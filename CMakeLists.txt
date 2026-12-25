@@ -89,7 +89,25 @@ if(NOT WIN32)
   FetchContent_MakeAvailable(minizip-ng)
 endif(NOT WIN32)
 
-# Source files
+# bcdec (needed by vtfpp for BC texture decompression)
+FetchContent_Declare(
+  bcdec
+  GIT_REPOSITORY https://github.com/craftablescience/bcdec.git
+  GIT_TAG        c3542bb56443d2b1f596127200b062b6ee2888c2
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(bcdec)
+
+# stb (header-only image loading, needed by vtfpp)
+FetchContent_Declare(
+  stb
+  GIT_REPOSITORY https://github.com/nothings/stb.git
+  GIT_TAG        master
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(stb)
+
+# ---------------- Source files ----------------
 set(IMGUI_CORE_SOURCES
   ${imgui_SOURCE_DIR}/imgui.cpp
   ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -123,6 +141,37 @@ set(SOURCEPP_CRYPTO_SOURCES
   ${kvpp_SOURCE_DIR}/src/sourcepp/crypto/CRC32.cpp
 )
 
+# sourcepp_compression (needed by vtfpp) - Linux only
+if(NOT WIN32)
+set(SOURCEPP_COMPRESSION_SOURCES
+  ${kvpp_SOURCE_DIR}/src/sourcepp/compression/LZMA.cpp
+)
+else(NOT WIN32)
+set(SOURCEPP_COMPRESSION_SOURCES "")
+endif(NOT WIN32)
+
+# vtfpp source files (texture decoding) - Linux only
+if(NOT WIN32)
+  file(GLOB VTFPP_ALL_SRCS "${kvpp_SOURCE_DIR}/src/vtfpp/*.cpp")
+  # Exclude ImageConversion.cpp which needs newer stb APNG support
+  set(VTFPP_SOURCES "")
+  foreach(src IN LISTS VTFPP_ALL_SRCS)
+    if(NOT src MATCHES "ImageConversion")
+      list(APPEND VTFPP_SOURCES "${src}")
+    endif()
+  endforeach()
+else(NOT WIN32)
+  set(VTFPP_SOURCES "")
+endif(NOT WIN32)
+
+# mdlpp source files (model loading)
+set(MDLPP_SOURCES
+  ${kvpp_SOURCE_DIR}/src/mdlpp/mdlpp.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/MDL.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VTX.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VVD.cpp
+)
+
 # vtkpp/vpkpp source files (VPK mounting for textures) - Linux only
 # Windows cross-compile uses manual VPK parser (VPKMount.cpp) instead
 if(NOT WIN32)
@@ -144,7 +193,9 @@ add_executable(EasyHammer
   ${IMGUI_BACKEND_SOURCES}
   ${TOOLPP_SOURCES}
   ${SOURCEPP_CRYPTO_SOURCES}
+  ${SOURCEPP_COMPRESSION_SOURCES}
   ${VPKPP_SOURCES}
+  ${MDLPP_SOURCES}
   ${CMAKE_SOURCE_DIR}/src/crypto_stub.cpp
 )
 
@@ -164,6 +215,12 @@ target_include_directories(EasyHammer PRIVATE
   ${hattrie_SOURCE_DIR}/include
   ${miniz_SOURCE_DIR}
   ${kvpp_SOURCE_DIR}/ext/half/include
+  ${bcdec_SOURCE_DIR}
+  ${bcdec_SOURCE_DIR}/include
+  ${stb_SOURCE_DIR}
+  ${stb_SOURCE_DIR}/deprecated
+  ${kvpp_SOURCE_DIR}/include/vtfpp
+  ${kvpp_SOURCE_DIR}/include/mdlpp
 )
 if(NOT WIN32)
   target_include_directories(EasyHammer PRIVATE
@@ -183,6 +240,7 @@ if(NOT WIN32)
     tomcrypt
     tommath
     z
+    zstd
     minizip
   )
 endif(NOT WIN32)
