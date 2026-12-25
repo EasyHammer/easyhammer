@@ -234,6 +234,9 @@ void App::ProcessInput() {
     // Transform gizmo drag (Selection tool)
     UpdateGizmoInteraction();
 
+    // Entity link drag-to-connect (Selection tool, Beginner)
+    UpdateEntityLinkInteraction();
+
     int mx, my;
     Uint32 buttons = SDL_GetMouseState(&mx, &my);
     bool rmb = buttons & SDL_BUTTON(SDL_BUTTON_RIGHT);
@@ -825,6 +828,94 @@ bool App::UpdateGizmoInteraction() {
     return gizmo_.dragging;
 }
 
+// --- Entity link drag-to-connect (Beginner mode) ---------------------------
+
+// Find the placed entity whose projected origin is closest to mouse screen pos.
+uint32_t App::FindEntityUnderMouse(const glm::vec2& mouse, float threshold) {
+    uint32_t bestId = 0;
+    float bestDist = threshold;
+    for (const auto& e : entities_) {
+        glm::vec2 s = ProjectToScreen(e.origin, *vp3D_);
+        if (s.x < -1e5f) continue;
+        float d = glm::length(s - mouse);
+        if (d < bestDist) { bestDist = d; bestId = e.id; }
+    }
+    return bestId;
+}
+
+bool App::UpdateEntityLinkInteraction() {
+    if (activeTool_ != ToolType::Selection) {
+        linkDragging_ = false;
+        linkSourceId_ = 0;
+        return false;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureMouse) return false;
+
+    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+
+    if (io.MouseDown[0]) {
+        if (!linkDragging_) {
+            uint32_t src = FindEntityUnderMouse(mouse, 16.f);
+            if (src != 0) {
+                linkDragging_ = true;
+                linkSourceId_ = src;
+                linkStartScreen_ = mouse;
+            }
+        }
+    } else {
+        if (linkDragging_) {
+            uint32_t dst = FindEntityUnderMouse(mouse, 16.f);
+            if (dst != 0 && dst != linkSourceId_) {
+                // Beginner: auto wire common OnTrigger -> Trigger pair
+                IOLink link;
+                link.srcEntityId = linkSourceId_;
+                link.srcOutput = "OnTrigger";
+                link.dstEntityId = dst;
+                link.dstInput = "Trigger";
+                link.delay = 0.f;
+                link.enabled = true;
+                entityIO_.AddLink(link);
+                fprintf(stderr, "Linked entity #%u.OnTrigger -> #%u.Trigger\n",
+                        linkSourceId_, dst);
+            }
+            linkDragging_ = false;
+            linkSourceId_ = 0;
+        }
+    }
+    return linkDragging_;
+}
+
+void App::RenderEntityLinkDrag(Viewport& vp) {
+    if (!linkDragging_) return;
+
+    const ImGuiIO& io = ImGui::GetIO();
+    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(2.f);
+    glColor3f(0.2f, 0.9f, 1.0f);  // cyan temp link
+    glBegin(GL_LINES);
+    glVertex2f(linkStartScreen_.x, linkStartScreen_.y);
+    glVertex2f(mouse.x, mouse.y);
+    glEnd();
+    glEnable(GL_DEPTH_TEST);
+
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+}
+
+
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
@@ -931,6 +1022,11 @@ void App::RenderViewports() {
     // Transform gizmo (Selection tool) — rendered into the 3D viewport
     if (activeTool_ == ToolType::Selection) {
         RenderTransformGizmo(*vp3D_);
+    }
+
+    // Entity link drag-to-connect preview (screen-space temp line)
+    if (activeTool_ == ToolType::Selection) {
+        RenderEntityLinkDrag(*vp3D_);
     }
 
     // Block tool drag feedback

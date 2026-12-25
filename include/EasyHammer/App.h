@@ -118,6 +118,11 @@ private:
                                    float& outT) const;
     static glm::vec3 GizmoAxisDir(GizmoAxis axis);
 
+    // Entity link drag-to-connect (Beginner mode)
+    bool UpdateEntityLinkInteraction();
+    void RenderEntityLinkDrag(Viewport& vp);
+    uint32_t FindEntityUnderMouse(const glm::vec2& mouse, float threshold);
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
@@ -177,6 +182,11 @@ private:
     };
     std::vector<PlacedEntity> entities_;
     EntityIO entityIO_;
+
+    // Entity link drag-to-connect state (Beginner mode)
+    uint32_t linkSourceId_ = 0;
+    bool linkDragging_ = false;
+    glm::vec2 linkStartScreen_ = glm::vec2(0.f);
 
     uint32_t nextBrushId_ = 1;
 
