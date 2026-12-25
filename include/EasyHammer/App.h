@@ -5,6 +5,9 @@
 #include "EasyHammer/UndoStack.h"
 #include "EasyHammer/Selection.h"
 #include "EasyHammer/VMF.h"
+#include "EasyHammer/SteamDetection.h"
+#include "EasyHammer/VPKMount.h"
+#include "EasyHammer/FGDParse.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -84,6 +87,12 @@ private:
     // Block tool: create a brush from the current drag rectangle
     void CommitBlockBrush();
 
+    // Portal 2 asset loading
+    void AutoDetectPortal2();
+    void LoadFGD();
+    void LoadTextures();
+    void RenderAssetBrowser();
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
@@ -102,6 +111,17 @@ private:
 
     ToolType activeTool_ = ToolType::Selection;
     BlockToolState blockTool_;
+
+    // --- Portal 2 assets (Milestone 3) ---
+    std::filesystem::path portal2Dir_;         // auto-detected or manually set
+    VPKMount vpkMount_;                        // mounted pak01_dir.vpk
+    FGDDocument fgdDoc_;                       // parsed portal2.fgd
+    bool fgdLoaded_ = false;
+    bool texturesLoaded_ = false;
+    char manualSteamPath_[512] = "";           // manual Steam path input
+    std::vector<VPKTexture> textureList_;      // textures from VPK
+    std::string selectedTexture_;              // currently selected texture
+    std::string selectedEntityClass_;          // currently selected entity class
 
     uint32_t nextBrushId_ = 1;
 

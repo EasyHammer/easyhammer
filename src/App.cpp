@@ -135,6 +135,13 @@ bool App::Init() {
     vpSide_->target= glm::vec3(0.f, 0.f, 0.f);
     vpSide_->up    = glm::vec3(0.f, 0.f, 1.f);
 
+    // --- Milestone 3: auto-detect Portal 2, load FGD and textures ---
+    AutoDetectPortal2();
+    if (!portal2Dir_.empty()) {
+        LoadFGD();
+        LoadTextures();
+    }
+
     return true;
 }
 
@@ -157,6 +164,33 @@ void App::setActiveTool(ToolType t) {
     blockTool_.active = false;  // cancel in-progress block on tool change
 }
 
+void App::AutoDetectPortal2() {
+    auto p = SteamDetection::DetectPortal2();
+    if (p) {
+        portal2Dir_ = *p;
+        fprintf(stderr, "Portal 2 detected at: %s\n", portal2Dir_.string().c_str());
+    } else {
+        fprintf(stderr, "Portal 2 not auto-detected. Set path manually.\n");
+    }
+}
+
+void App::LoadFGD() {
+    if (portal2Dir_.empty()) return;
+    std::filesystem::path fgdPath = portal2Dir_ / "portal2" / "fgd" / "portal2.fgd";
+    fgdDoc_ = ParseFGD(fgdPath);
+    fgdLoaded_ = !fgdDoc_.entities.empty();
+}
+
+void App::LoadTextures() {
+    if (portal2Dir_.empty()) return;
+    std::filesystem::path vpkPath = SteamDetection::Pak01Path(portal2Dir_);
+    if (vpkMount_.Open(vpkPath)) {
+        textureList_ = vpkMount_.ListTextures("materials/");
+        texturesLoaded_ = true;
+    } else {
+    }
+}
+
 void App::ProcessInput() {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -165,18 +199,13 @@ void App::ProcessInput() {
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE)
             running_ = false;
 
-        // Keyboard shortcuts (only when ImGui isn't capturing)
         if (e.type == SDL_KEYDOWN && !ImGui::GetIO().WantCaptureKeyboard) {
             const SDL_Keysym& k = e.key.keysym;
             bool ctrl = (k.mod & KMOD_CTRL) != 0;
             if (ctrl && k.sym == SDLK_z) {
-                if (e.key.repeat == 0) {
-                    if (undoStack_.CanUndo()) undoStack_.Undo();
-                }
+                if (e.key.repeat == 0 && undoStack_.CanUndo()) undoStack_.Undo();
             } else if (ctrl && k.sym == SDLK_y) {
-                if (e.key.repeat == 0) {
-                    if (undoStack_.CanRedo()) undoStack_.Redo();
-                }
+                if (e.key.repeat == 0 && undoStack_.CanRedo()) undoStack_.Redo();
             } else if (k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER) {
                 if (activeTool_ == ToolType::Block && blockTool_.active) {
                     CommitBlockBrush();
@@ -195,19 +224,6 @@ void App::ProcessInput() {
     Uint32 buttons = SDL_GetMouseState(&mx, &my);
     bool rmb = buttons & SDL_BUTTON(SDL_BUTTON_RIGHT);
 
-    // Block tool: drag in 2D orthographic viewports
-    if (activeTool_ == ToolType::Block) {
-        if (buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) {
-            if (!ImGui::GetIO().WantCaptureMouse) {
-                // Determine which viewport the mouse is over
-                Viewport* hovered = nullptr;
-                if (ImGui::IsMouseHoveringRect(vpTop_->fboTexture() ? ImVec2(0,0) : ImVec2(0,0), ImVec2(0,0))) {}
-                // We'll handle block drag in the viewport UI render phase using ImGui mouse data
-            }
-        }
-    }
-
-    // WASD + RMB fly in 3D view
     if (rmb && ImGui::GetIO().WantCaptureMouse == false) {
         int relx, rely;
         SDL_GetRelativeMouseState(&relx, &rely);
@@ -238,24 +254,23 @@ void App::RenderTopBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Map", "Ctrl+N")) { brushes_.clear(); selection_.Clear(); nextBrushId_ = 1; }
-            if (ImGui::MenuItem("Open...", "Ctrl+O")) { ShowOpenDialog(); }
-            if (ImGui::MenuItem("Save", "Ctrl+S")) { ShowSaveDialog(); }
-            if (ImGui::MenuItem("Save As...")) { ShowSaveDialog(); }
+            if (ImGui::MenuItem("Open...", "Ctrl+O")) { openFileDialog_ = true; }
+            if (ImGui::MenuItem("Save", "Ctrl+S")) { saveFileDialog_ = true; }
+            if (ImGui::MenuItem("Save As...")) { saveFileDialog_ = true; }
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) running_ = false;
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit")) {
-            bool canUndo = undoStack_.CanUndo();
-            bool canRedo = undoStack_.CanRedo();
-            if (ImGui::MenuItem("Undo", "Ctrl+Z", nullptr, canUndo)) { undoStack_.Undo(); }
-            if (ImGui::MenuItem("Redo", "Ctrl+Y", nullptr, canRedo)) { undoStack_.Redo(); }
+            if (ImGui::MenuItem("Undo", "Ctrl+Z", nullptr, undoStack_.CanUndo())) undoStack_.Undo();
+            if (ImGui::MenuItem("Redo", "Ctrl+Y", nullptr, undoStack_.CanRedo())) undoStack_.Redo();
             ImGui::Separator();
-            if (ImGui::MenuItem("Selection Tool", "1")) { setActiveTool(ToolType::Selection); }
-            if (ImGui::MenuItem("Block Tool", "2")) { setActiveTool(ToolType::Block); }
-            if (ImGui::MenuItem("Clipping Tool", "3")) { setActiveTool(ToolType::Clip); }
+            if (ImGui::MenuItem("Selection Tool", "1")) setActiveTool(ToolType::Selection);
+            if (ImGui::MenuItem("Block Tool", "2")) setActiveTool(ToolType::Block);
+            if (ImGui::MenuItem("Clipping Tool", "3")) setActiveTool(ToolType::Clip);
             if (editorMode_ == EditorMode::Advanced) {
-                if (ImGui::MenuItem("Vertex Tool", "4")) { setActiveTool(ToolType::Vertex); }
+                if (ImGui::MenuItem("Vertex Tool", "4")) setActiveTool(ToolType::Vertex);
+                if (ImGui::MenuItem("Entity Tool", "5")) setActiveTool(ToolType::Selection);  // entity tool uses selection
             }
             ImGui::EndMenu();
         }
@@ -263,9 +278,14 @@ void App::RenderTopBar() {
             ImGui::MenuItem("Grid", nullptr, &showGrid_);
             ImGui::MenuItem("Axes", nullptr, &showAxes_);
             ImGui::Separator();
-            ImGui::MenuItem("Textured", nullptr, nullptr);
-            ImGui::MenuItem("Shaded", nullptr, nullptr);
             ImGui::MenuItem("Wireframe", nullptr, &showWireframe_);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Assets")) {
+            if (ImGui::MenuItem("Auto-detect Portal 2")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
+            if (ImGui::MenuItem("Load FGD...")) { openFileDialog_ = true; }  // reuse dialog
+            if (ImGui::MenuItem("Load Textures...")) { openFileDialog_ = true; }
+            if (ImGui::MenuItem("Set Steam Path...")) { /* manual path dialog */ }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Mode")) {
@@ -284,8 +304,8 @@ void App::RenderToolPalette() {
     ImGui::Text("Tool Palette");
     ImGui::Separator();
 
-    const char* toolLabels[] = { "Selection", "Block Tool", "Clipping Tool", "Vertex Tool" };
-    for (int i = 0; i < 4; ++i) {
+    const char* toolLabels[] = { "Selection", "Block Tool", "Clipping Tool", "Vertex Tool", "Entity Tool" };
+    for (int i = 0; i < 5; ++i) {
         ToolType t = (ToolType)i;
         bool advancedOnly = (t == ToolType::Vertex);
         if (advancedOnly && editorMode_ == EditorMode::Beginner) {
@@ -302,10 +322,8 @@ void App::RenderToolPalette() {
     }
     ImGui::Separator();
 
-    // Block tool controls
     if (activeTool_ == ToolType::Block) {
         ImGui::Text("Block Tool: drag in 2D view, Enter to create");
-        ImGui::Text("Height: 128 units");
         if (blockTool_.active) {
             ImGui::TextColored(ImVec4(0.f, 0.8f, 0.f, 1.f), "Drag in progress...");
         }
@@ -314,7 +332,12 @@ void App::RenderToolPalette() {
     ImGui::Separator();
     ImGui::Text("Grid Snap");
     static int snap = 16;
-    ImGui::SliderInt("##snap", &snap, 1, 64);
+    if (editorMode_ == EditorMode::Beginner) {
+        ImGui::Text("16 / 32 (Beginner)");
+        snap = 16;
+    } else {
+        ImGui::SliderInt("##snap", &snap, 1, 64);
+    }
 
     ImGui::Separator();
     ImGui::Text("Beginner Palette");
@@ -329,19 +352,85 @@ void App::RenderToolPalette() {
     ImGui::End();
 }
 
+void App::RenderAssetBrowser() {
+    ImGui::Begin("Assets");
+
+    // --- Portal 2 detection ---
+    ImGui::Text("Portal 2 Path:");
+    if (portal2Dir_.empty()) {
+        ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Not detected");
+    } else {
+        ImGui::Text("%s", portal2Dir_.string().c_str());
+    }
+    ImGui::InputText("Manual Path", manualSteamPath_, IM_ARRAYSIZE(manualSteamPath_));
+    if (ImGui::Button("Detect")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
+
+    ImGui::Separator();
+
+    // --- FGD / Entities ---
+    ImGui::Text("FGD Entities: %s", fgdLoaded_ ? "loaded" : "not loaded");
+    if (ImGui::Button("Reload FGD")) { LoadFGD(); }
+
+    ImGui::Separator();
+    ImGui::Text("Entity Tool (from FGD):");
+    if (fgdLoaded_) {
+        static char entityFilter[64] = "";
+        ImGui::InputText("Filter", entityFilter, IM_ARRAYSIZE(entityFilter));
+
+        ImGui::BeginChild("EntityList", ImVec2(0, 150), true);
+        for (const auto& ent : fgdDoc_.entities) {
+            if (entityFilter[0] != '\0' && ent.classType.find(entityFilter) == std::string::npos)
+                continue;
+            bool selected = (selectedEntityClass_ == ent.classType);
+            if (ImGui::Selectable(ent.classType.c_str(), &selected)) {
+                selectedEntityClass_ = ent.classType;
+            }
+        }
+        ImGui::EndChild();
+    } else {
+        ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Load portal2.fgd first");
+    }
+
+    ImGui::Separator();
+
+    // --- Textures ---
+    ImGui::Text("Textures: %s", texturesLoaded_ ? "loaded" : "not loaded");
+    if (ImGui::Button("Reload Textures")) { LoadTextures(); }
+
+    ImGui::SameLine();
+    ImGui::Text("(%zu textures)", textureList_.size());
+
+    ImGui::BeginChild("TextureList", ImVec2(0, 200), true);
+    static char texFilter[64] = "";
+    ImGui::InputText("Filter", texFilter, IM_ARRAYSIZE(texFilter));
+
+    for (const auto& tex : textureList_) {
+        if (texFilter[0] != '\0' && tex.name.find(texFilter) == std::string::npos)
+            continue;
+        bool selected = (selectedTexture_ == tex.name);
+        if (ImGui::Selectable(tex.name.c_str(), &selected)) {
+            selectedTexture_ = tex.name;
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
 void App::RenderRightSidebar() {
     ImGui::Begin("Sidebar");
 
     ImGui::Text("Textures");
     ImGui::Separator();
-    ImGui::TextWrapped("(texture browser - Milestone 3)");
-    ImGui::Spacing();
+    RenderAssetBrowser();
 
+    ImGui::Separator();
     ImGui::Text("VisGroups");
     ImGui::Separator();
     ImGui::TextWrapped("(visgroups - Milestone 2)");
     ImGui::Spacing();
 
+    ImGui::Separator();
     ImGui::Text("Properties");
     ImGui::Separator();
     ImGui::Text("Editor Mode:");
@@ -357,25 +446,30 @@ void App::RenderRightSidebar() {
     ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
     ImGui::Text("Redo: %s", undoStack_.RedoName().empty() ? "-" : undoStack_.RedoName().c_str());
 
+    if (!selectedEntityClass_.empty()) {
+        ImGui::Separator();
+        ImGui::Text("Entity: %s", selectedEntityClass_.c_str());
+        if (ImGui::Button("Place Entity")) {
+            // Place entity at origin (Milestone 3/4: place at cursor)
+            fprintf(stderr, "Placing entity: %s\n", selectedEntityClass_.c_str());
+        }
+    }
+
     ImGui::End();
 }
 
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
-    // Compute brush bounds for visualization
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
 
     auto corners = box.Corners();
-
-    // Draw brush edges as wireframe
     glLineWidth(1.5f);
     glBegin(GL_LINES);
     glColor3f(0.6f, 0.6f, 0.6f);
-    // Box edges (12 edges)
     int edges[12][2] = {
-        {0,1},{1,2},{2,3},{3,0},  // bottom
-        {4,5},{5,6},{6,7},{7,4},  // top
-        {0,4},{1,5},{2,6},{3,7},  // vertical
+        {0,1},{1,2},{2,3},{3,0},
+        {4,5},{5,6},{6,7},{7,4},
+        {0,4},{1,5},{2,6},{3,7},
     };
     for (auto& e : edges) {
         glVertex3fv(glm::value_ptr(corners[e[0]]));
@@ -426,10 +520,8 @@ void App::RenderViewports() {
 
     ImGui::End();
 
-    // --- Block tool drag feedback: draw the drag rectangle in the hovered 2D viewport ---
+    // Block tool drag feedback
     if (activeTool_ == ToolType::Block && blockTool_.active) {
-        // We draw into each 2D viewport's FBO. Simplified: draw in all viewports.
-        // Rebind to the viewport FBO and draw the drag box.
         glLineWidth(2.f);
         glColor3f(0.f, 0.8f, 0.f);
         glBegin(GL_LINE_LOOP);
@@ -458,6 +550,7 @@ void App::RenderStatusBar() {
         case ToolType::Block: toolName = "Block Tool"; break;
         case ToolType::Clip: toolName = "Clipping Tool"; break;
         case ToolType::Vertex: toolName = "Vertex Tool"; break;
+        default: toolName = "Entity Tool"; break;
     }
     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.f),
                        "Mode: %s   |   Tool: %s   |   Brushes: %zu   |   FPS: %.1f",
@@ -471,16 +564,26 @@ void App::ShowOpenDialog() {
     OPENFILENAME ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = nullptr;
-    ofn.lpstrFilter = "VMF Files (*.vmf)\0*.vmf\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = "All Files (*.*)\0*.*\0VMF Files (*.vmf)\0*.vmf\0FGD Files (*.fgd)\0*.fgd\0";
     ofn.lpstrFile = filePath_;
     ofn.nMaxFile = sizeof(filePath_);
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
     if (GetOpenFileNameA(&ofn)) {
-        LoadVMF(filePath_);
+        std::string ext = filePath_;
+        size_t dot = ext.rfind('.');
+        if (dot != std::string::npos) {
+            std::string extension = ext.substr(dot);
+            if (extension == ".vmf") LoadVMF(filePath_);
+            else if (extension == ".fgd") {
+                // Manual FGD load
+                fgdDoc_ = ParseFGD(filePath_);
+                fgdLoaded_ = !fgdDoc_.entities.empty();
+            }
+        }
     }
 #else
     openFileDialog_ = true;
-    ImGui::OpenPopup("Open VMF");
+    ImGui::OpenPopup("Open File");
 #endif
 }
 
@@ -505,23 +608,15 @@ void App::ShowSaveDialog() {
 void App::CommitBlockBrush() {
     if (!blockTool_.active) return;
 
-    // Compute the brush bounds from the drag rectangle
     glm::vec3 minP = glm::min(blockTool_.dragStart, blockTool_.dragEnd);
     glm::vec3 maxP = glm::max(blockTool_.dragStart, blockTool_.dragEnd);
 
-    // Ensure non-zero size
     if (glm::all(glm::epsilonEqual(minP, maxP, 0.01f))) {
         blockTool_.active = false;
         return;
     }
 
     Brush brush(nextBrushId_++);
-
-    // 6 planes forming an AABB (normals point inward)
-    // X min: normal = (-1,0,0), solid is x >= min => -x + min <= 0 => normal=(-1,0,0), dist = min.x
-    // Actually plane: normal·p = dist, solid side is normal·p <= dist (normal points inward)
-    // For x-min face: inward normal points in +X direction: (1,0,0), solid is x >= min => x - min >= 0 => -x + min <= 0
-    // So: normal = (-1,0,0), dist = -min.x  => -x <= -min.x => x >= min.x ✓
     brush.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
     brush.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f),  maxP.x));
     brush.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
@@ -531,7 +626,6 @@ void App::CommitBlockBrush() {
 
     for (int i = 0; i < 6; ++i) brush.faceTextures.push_back("tools/toolstrigger");
 
-    // Push undo command
     auto brushCopy = brush;
     undoStack_.Push(std::make_unique<LambdaCommand<
         std::function<void()>,
@@ -560,7 +654,6 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     selection_.Clear();
     nextBrushId_ = 1;
 
-    // Find the "world" root element
     const KVElement* world = nullptr;
     for (const auto& elem : doc.root) {
         if (elem.key == "world") { world = &elem; break; }
@@ -570,9 +663,8 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     uint32_t id = 1;
     for (const auto& solid : FindChildren(*world, "solid")) {
         Brush brush(id++);
-        // Read sides
         for (const auto& side : FindChildren(*solid, "side")) {
-            brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), 0.f));  // placeholder
+            brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), 0.f));
             brush.faceTextures.push_back("tools/toolstrigger");
         }
         if (!brush.planes.empty()) {
@@ -581,7 +673,6 @@ bool App::LoadVMF(const std::filesystem::path& path) {
         }
     }
 
-    // Read entities
     for (const auto& ent : FindChildren(*world, "entity")) {
         (void)ent;
     }
@@ -602,26 +693,23 @@ bool App::SaveVMF(const std::filesystem::path& path) {
         KVElement solid("solid", "");
         solid.children.emplace_back("id", std::to_string(brush.id));
 
-        // Compute bounds for sides
         AABB box = brush.ComputeBounds();
         if (box.IsEmpty()) continue;
 
-        auto corners = box.Corners();
-        // Generate 6 sides from AABB
         struct SideDef { glm::vec3 p1, p2, p3; std::string tex; };
         SideDef sides[6] = {
-            { {box.min.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.max.y, box.min.z}, "tools/toolstrigger" },  // bottom
-            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.min.y, box.max.z}, "tools/toolstrigger" },  // top
-            { {box.min.x, box.min.y, box.min.z}, {box.min.x, box.max.y, box.min.z}, {box.min.x, box.max.y, box.max.z}, "tools/toolstrigger" },  // left
-            { {box.max.x, box.max.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.max.z}, "tools/toolstrigger" },  // right
-            { {box.min.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.min.z}, "tools/toolstrigger" },  // front
-            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.min.z}, "tools/toolstrigger" },  // back
+            { {box.min.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.max.y, box.min.z}, "tools/toolstrigger" },
+            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.min.y, box.max.z}, "tools/toolstrigger" },
+            { {box.min.x, box.min.y, box.min.z}, {box.min.x, box.max.y, box.min.z}, {box.min.x, box.max.y, box.max.z}, "tools/toolstrigger" },
+            { {box.max.x, box.max.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.max.z}, "tools/toolstrigger" },
+            { {box.min.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.min.z}, "tools/toolstrigger" },
+            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.min.z}, "tools/toolstrigger" },
         };
 
         int sideIdx = 0;
         for (const auto& sd : sides) {
             Plane pl = Plane::FromPoints(sd.p1, sd.p2, sd.p3);
-            // Plane as 3 points in VMF format: "(x y z) (x y z) (x y z)"
+            (void)pl;
             char planeBuf[256];
             snprintf(planeBuf, sizeof(planeBuf), "(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
                      sd.p1.x, sd.p1.y, sd.p1.z,
@@ -663,12 +751,25 @@ void App::Run() {
 
         // File dialogs
         if (openFileDialog_) {
-            ImGui::OpenPopup("Open VMF");
+            ImGui::OpenPopup("Open File");
         }
-        if (ImGui::BeginPopupModal("Open VMF", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::Text("VMF file path (Win32 native dialog on Windows):");
+        if (ImGui::BeginPopupModal("Open File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("File path:");
             ImGui::InputText("Path", filePath_, IM_ARRAYSIZE(filePath_));
-            if (ImGui::Button("Open")) { LoadVMF(filePath_); openFileDialog_ = false; ImGui::CloseCurrentPopup(); }
+            if (ImGui::Button("Open")) {
+                std::string p = filePath_;
+                size_t dot = p.rfind('.');
+                if (dot != std::string::npos) {
+                    std::string ext = p.substr(dot);
+                    if (ext == ".vmf") LoadVMF(p);
+                    else if (ext == ".fgd") {
+                        fgdDoc_ = ParseFGD(p);
+                        fgdLoaded_ = !fgdDoc_.entities.empty();
+                    }
+                }
+                openFileDialog_ = false;
+                ImGui::CloseCurrentPopup();
+            }
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) { openFileDialog_ = false; ImGui::CloseCurrentPopup(); }
             ImGui::EndPopup();
