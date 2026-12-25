@@ -562,6 +562,31 @@ void App::RenderCordonBounds(Viewport& vp) {
     glEnd();
 }
 
+void App::RenderPointfileLeaks(Viewport& vp) {
+    if (pointfile_.empty()) return;
+
+    glLineWidth(2.0f);
+    glColor3f(1.0f, 0.0f, 0.0f);  // red leak lines
+
+    for (const auto& path : pointfile_.paths) {
+        if (path.points.size() < 2) continue;
+        glBegin(GL_LINE_STRIP);
+        for (const auto& pt : path.points) {
+            glVertex3fv(glm::value_ptr(pt));
+        }
+        glEnd();
+
+        // Draw endpoints as markers
+        glPointSize(5.f);
+        glBegin(GL_POINTS);
+        glColor3f(1.0f, 0.5f, 0.0f);
+        glVertex3fv(glm::value_ptr(path.points.front()));
+        glVertex3fv(glm::value_ptr(path.points.back()));
+        glEnd();
+    }
+    glPointSize(1.f);
+}
+
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
@@ -661,6 +686,12 @@ void App::RenderViewports() {
     RenderFunnelBridgePreviews(*vp3D_);
     RenderCordonBounds(*vp3D_);
 
+    // Pointfile leak visualizer — render in all 4 viewports (3D + 2D)
+    RenderPointfileLeaks(*vp3D_);
+    RenderPointfileLeaks(*vpTop_);
+    RenderPointfileLeaks(*vpFront_);
+    RenderPointfileLeaks(*vpSide_);
+
     // Block tool drag feedback
     if (activeTool_ == ToolType::Block && blockTool_.active) {
         glLineWidth(2.f);
@@ -711,6 +742,29 @@ void App::RenderCompileDialog() {
     ImGui::Checkbox("vrad.exe", &runVrad_);
 
     ImGui::Separator();
+    ImGui::Text("Tools:");
+    ImGui::Checkbox("vbsp.exe", &runVbsp_);
+    ImGui::SameLine();
+    ImGui::Checkbox("vvis.exe", &runVvis_);
+    ImGui::SameLine();
+    ImGui::Checkbox("vrad.exe", &runVrad_);
+
+    ImGui::Separator();
+    ImGui::Text("Pointfile (Leak Visualizer):");
+    ImGui::InputText("##pointfile", pointfilePath_, IM_ARRAYSIZE(pointfilePath_));
+    ImGui::SameLine();
+    if (ImGui::Button("Load .lin")) {
+        pointfile_ = ReadPointfile(pointfilePath_);
+        fprintf(stderr, "Pointfile loaded: %zu paths, %zu points\n",
+                pointfile_.paths.size(), pointfile_.totalPoints());
+    }
+    if (!pointfile_.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.f), "%zu leak path(s) loaded",
+                           pointfile_.paths.size());
+    }
+
+    ImGui::Separator();
     if (ImGui::Button("Compile", ImVec2(100, 0))) {
         compiling_ = true;
         compileResults_.clear();
@@ -731,6 +785,17 @@ void App::RenderCompileDialog() {
                 compileLog_ += "\n--- exit code: " + std::to_string(r.exitCode) + " ---\n";
                 if (r.leakDetected) {
                     compileLog_ += ">>> LEAK DETECTED <<<\n";
+                    // Auto-load .lin pointfile if not manually set
+                    if (pointfilePath_[0] == '\0') {
+                        std::filesystem::path autoLin =
+                            mapFile.parent_path() / (std::string(compileMapName_) + ".lin");
+                        if (std::filesystem::exists(autoLin)) {
+                            pointfile_ = ReadPointfile(autoLin);
+                            snprintf(pointfilePath_, sizeof(pointfilePath_), "%s",
+                                     autoLin.string().c_str());
+                            compileLog_ += "Pointfile auto-loaded: " + autoLin.string() + "\n";
+                        }
+                    }
                 }
             }
         }

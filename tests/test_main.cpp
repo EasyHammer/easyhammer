@@ -1,5 +1,6 @@
 #include "test_planes.cpp"
 #include "test_vmf.cpp"
+#include "test_pointfile.cpp"
 
 int main() {
     int failed = 0;
@@ -15,6 +16,10 @@ int main() {
     if (!test_vmf_roundtrip()) { printf("FAIL: vmf_roundtrip\n"); failed++; }
     if (!test_keyvalues_parse()) { printf("FAIL: keyvalues_parse\n"); failed++; }
     if (!test_keyvalues_write()) { printf("FAIL: keyvalues_write\n"); failed++; }
+
+    printf("\n=== Pointfile Tests ===\n");
+    if (!test_pointfile_parse()) { printf("FAIL: pointfile_parse\n"); failed++; }
+    if (!test_pointfile_empty()) { printf("FAIL: pointfile_empty\n"); failed++; }
 
     printf("\n=== Results: %d failed ===\n", failed);
     return failed ? 1 : 0;

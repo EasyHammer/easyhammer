@@ -10,6 +10,7 @@
 #include "EasyHammer/FGDParse.h"
 #include "EasyHammer/EntityIO.h"
 #include "EasyHammer/Compile.h"
+#include "EasyHammer/Pointfile.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -100,6 +101,7 @@ private:
     void RenderTrajectoryArcs(Viewport& vp);
     void RenderLaserBeams(Viewport& vp);
     void RenderFunnelBridgePreviews(Viewport& vp);
+    void RenderPointfileLeaks(Viewport& vp);
     void RenderCordonBounds(Viewport& vp);
     void RenderCompileDialog();
     void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
@@ -156,6 +158,8 @@ private:
     char compileMapName_[64] = "chapter0";
     int compilePresetIdx_ = 1;  // 0=Fast, 1=Full, 2=HDR
     bool runVbsp_ = true, runVvis_ = true, runVrad_ = true;
+    char pointfilePath_[512] = "";   // .lin pointfile path (leak visualizer)
+    Pointfile pointfile_;            // parsed leak paths
 
     // Cordon bounds
     glm::vec3 cordonMin = glm::vec3(-512.f);

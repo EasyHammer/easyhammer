@@ -18,8 +18,10 @@ add_executable(eh_tests
   test_main.cpp
   test_planes.cpp
   test_vmf.cpp
+  test_pointfile.cpp
   ../src/VMF.cpp
   ../src/Brush.cpp
+  ../src/Pointfile.cpp
 )
 
 target_include_directories(eh_tests PRIVATE
