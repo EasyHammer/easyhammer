@@ -144,6 +144,12 @@ private:
     void RenderClipLine(Viewport& vp);
     void ApplyClip();
 
+    // Vertex manipulation (Advanced, Milestone 2)
+    bool UpdateVertexToolInteraction();
+    void RenderVertexPoints(Viewport& vp);
+    int FindVertexUnderMouse(const glm::vec2& mouse, float threshold);
+    void ApplyVertexMove();
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
@@ -178,6 +184,17 @@ private:
     ToolType activeTool_ = ToolType::Selection;
     BlockToolState blockTool_;
     ClipToolState clipTool_;
+
+    // Vertex manipulation state (Advanced mode)
+    struct VertexToolState {
+        bool active = false;
+        uint32_t brushId = 0;
+        int vertexIdx = -1;           // 0-7 corner index
+        bool dragging = false;
+        glm::vec3 dragStart = glm::vec3(0.f);
+        glm::vec3 dragOffset = glm::vec3(0.f);
+    };
+    VertexToolState vertexTool_;
 
     // --- Portal 2 assets (Milestone 3) ---
     std::filesystem::path portal2Dir_;         // auto-detected or manually set

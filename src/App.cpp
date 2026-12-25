@@ -244,6 +244,9 @@ void App::ProcessInput() {
     // Clip tool drag (Selection tool)
     UpdateClipToolInteraction();
 
+    // Vertex manipulation drag (Selection tool, Advanced)
+    UpdateVertexToolInteraction();
+
     int mx, my;
     Uint32 buttons = SDL_GetMouseState(&mx, &my);
     bool rmb = buttons & SDL_BUTTON(SDL_BUTTON_RIGHT);
@@ -368,6 +371,16 @@ void App::RenderToolPalette() {
         }
         ImGui::SameLine();
         ImGui::Text("Keep: %s", clipTool_.keepFront ? "Front" : "Back");
+    }
+
+    if (activeTool_ == ToolType::Vertex) {
+        ImGui::Text("Vertex Tool (Advanced): drag corner to move");
+        if (editorMode_ != EditorMode::Advanced) {
+            ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Switch to Advanced mode");
+        }
+        if (vertexTool_.dragging) {
+            ImGui::TextColored(ImVec4(1.f, 0.f, 0.f, 1.f), "Vertex #%d moving...", vertexTool_.vertexIdx);
+        }
     }
 
     ImGui::Separator();
@@ -935,7 +948,7 @@ void App::RenderEntityLinkDrag(Viewport& vp) {
     glPopMatrix();
 }
 
-// --- Clip tool (Milestone 2) ----------------------------------------------
+// --- Vertex manipulation (Advanced, Milestone 2) -------------------------
 
 // Unproject a screen-space point to a world-space point on the viewport's
 // orthographic plane. Returns the camera position if the ray is parallel.
@@ -1218,6 +1231,179 @@ void App::RenderClipLine(Viewport& vp) {
     glPopMatrix();
 }
 
+// --- Vertex manipulation (Advanced, Milestone 2) -------------------------
+
+// Find the corner vertex of the selected brush closest to mouse screen pos.
+int App::FindVertexUnderMouse(const glm::vec2& mouse, float threshold) {
+    const auto& sel = selection_.GetSelected();
+    if (sel.size() != 1) return -1;
+    uint32_t brushId = *sel.begin();
+
+    Brush* brush = nullptr;
+    for (auto& b : brushes_) {
+        if (b.id == brushId) { brush = &b; break; }
+    }
+    if (!brush) return -1;
+
+    AABB box = brush->ComputeBounds();
+    if (box.IsEmpty()) return -1;
+    auto corners = box.Corners();
+
+    int bestIdx = -1;
+    float bestDist = threshold;
+    for (int i = 0; i < 8; ++i) {
+        glm::vec2 s = ProjectToScreen(corners[i], *vp3D_);
+        if (s.x < -1e5f) continue;
+        float d = glm::length(s - mouse);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+    }
+    return bestIdx;
+}
+
+bool App::UpdateVertexToolInteraction() {
+    if (activeTool_ != ToolType::Vertex) {
+        vertexTool_.active = false;
+        vertexTool_.dragging = false;
+        return false;
+    }
+    // Vertex manipulation is Advanced-only
+    if (editorMode_ != EditorMode::Advanced) {
+        vertexTool_.active = false;
+        return false;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureMouse) return false;
+
+    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+
+    if (io.MouseDown[0]) {
+        if (!vertexTool_.dragging) {
+            int idx = FindVertexUnderMouse(mouse, 14.f);
+            if (idx >= 0) {
+                const auto& sel = selection_.GetSelected();
+                uint32_t brushId = *sel.begin();
+                Brush* brush = nullptr;
+                for (auto& b : brushes_) {
+                    if (b.id == brushId) { brush = &b; break; }
+                }
+                if (!brush) return false;
+
+                AABB box = brush->ComputeBounds();
+                auto corners = box.Corners();
+
+                vertexTool_.active = true;
+                vertexTool_.dragging = true;
+                vertexTool_.brushId = brushId;
+                vertexTool_.vertexIdx = idx;
+                vertexTool_.dragStart = corners[idx];
+                vertexTool_.dragOffset = glm::vec3(0.f);
+            }
+        } else {
+            Viewport* v = vp3D_.get();
+            float screenY = mouse.y;
+            float screenH = io.DisplaySize.y;
+            if (screenY < screenH * 0.5f) v = vpTop_.get();
+            else v = vpFront_.get();
+
+            glm::vec3 newPos = UnprojectToViewportPlane(mouse, *v);
+            vertexTool_.dragOffset = newPos - vertexTool_.dragStart;
+            ApplyVertexMove();
+        }
+    } else {
+        vertexTool_.dragging = false;
+    }
+
+    return vertexTool_.dragging;
+}
+
+void App::ApplyVertexMove() {
+    if (!vertexTool_.dragging) return;
+
+    const auto& sel = selection_.GetSelected();
+    if (sel.size() != 1) return;
+    uint32_t brushId = *sel.begin();
+
+    size_t brushIdx = 0;
+    bool found = false;
+    for (size_t i = 0; i < brushes_.size(); ++i) {
+        if (brushes_[i].id == brushId) { brushIdx = i; found = true; break; }
+    }
+    if (!found) return;
+
+    static bool undoPushed = false;
+    static Brush undoBrush;
+    if (!undoPushed) {
+        undoBrush = brushes_[brushIdx];
+        undoPushed = true;
+        undoStack_.Push(std::make_unique<LambdaCommand<
+            std::function<void()>,
+            std::function<void()>>>(
+            [this, brushIdx]() {
+                brushes_[brushIdx] = undoBrush;
+                undoPushed = false;
+            },
+            [this, brushIdx]() {
+                undoPushed = false;
+            },
+            "Move Vertex"));
+    }
+
+    Brush* brush = &brushes_[brushIdx];
+    AABB box = brush->ComputeBounds();
+    auto corners = box.Corners();
+
+    corners[vertexTool_.vertexIdx] += vertexTool_.dragOffset;
+
+    AABB newBox;
+    for (const auto& p : corners) newBox.AddPoint(p);
+    if (newBox.IsEmpty()) return;
+
+    glm::vec3 minP = newBox.min;
+    glm::vec3 maxP = newBox.max;
+    brush->planes.clear();
+    brush->faceTextures.clear();
+    brush->planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
+    brush->planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f),  maxP.x));
+    brush->planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
+    for (int i = 0; i < 6; ++i) brush->faceTextures.push_back("tools/toolstrigger");
+}
+
+void App::RenderVertexPoints(Viewport& vp) {
+    if (activeTool_ != ToolType::Vertex) return;
+    if (editorMode_ != EditorMode::Advanced) return;
+
+    const auto& sel = selection_.GetSelected();
+    if (sel.size() != 1) return;
+    uint32_t brushId = *sel.begin();
+
+    Brush* brush = nullptr;
+    for (auto& b : brushes_) {
+        if (b.id == brushId) { brush = &b; break; }
+    }
+    if (!brush) return;
+
+    AABB box = brush->ComputeBounds();
+    if (box.IsEmpty()) return;
+    auto corners = box.Corners();
+
+    glPointSize(6.f);
+    glBegin(GL_POINTS);
+    for (int i = 0; i < 8; ++i) {
+        glm::vec2 s = ProjectToScreen(corners[i], vp);
+        if (s.x < -1e5f) continue;
+        if (vertexTool_.dragging && vertexTool_.vertexIdx == i)
+            glColor3f(1.f, 0.f, 0.f);
+        else
+            glColor3f(0.f, 1.f, 0.f);
+        glVertex2f(s.x, s.y);
+    }
+    glEnd();
+    glPointSize(1.f);
+}
+
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
@@ -1337,6 +1523,14 @@ void App::RenderViewports() {
         RenderClipLine(*vpTop_);
         RenderClipLine(*vpFront_);
         RenderClipLine(*vpSide_);
+    }
+
+    // Vertex manipulation preview — rendered in all viewports
+    if (activeTool_ == ToolType::Vertex) {
+        RenderVertexPoints(*vp3D_);
+        RenderVertexPoints(*vpTop_);
+        RenderVertexPoints(*vpFront_);
+        RenderVertexPoints(*vpSide_);
     }
 
     // Block tool drag feedback
