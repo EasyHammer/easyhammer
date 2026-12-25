@@ -14,6 +14,8 @@ extern "C" {
 #define GL_DEPTH_TEST             0x0B71
 #define GL_LINES                  0x0001
 #define GL_FRAMEBUFFER            0x8D40
+#define GL_PROJECTION             0x1708
+#define GL_MODELVIEW              0x1700
 #define GL_COLOR_ATTACHMENT0      0x8CE0
 #define GL_TEXTURE_2D             0x0DE1
 #define GL_RGBA8                  0x8058
@@ -56,6 +58,11 @@ extern void (*glClear)(unsigned int);
 extern void (*glEnable)(unsigned int);
 extern void (*glDisable)(unsigned int);
 extern void (*glViewport)(int, int, int, int);
+extern void (*glMatrixMode)(unsigned int);
+extern void (*glPushMatrix)(void);
+extern void (*glPopMatrix)(void);
+extern void (*glLoadIdentity)(void);
+extern void (*glOrtho)(double, double, double, double, double, double);
 extern void (*glLineWidth)(float);
 extern void (*glPointSize)(float);
 extern void (*glDepthFunc)(unsigned int);
@@ -94,6 +101,7 @@ extern void (*glDrawElements)(unsigned int, int, unsigned int, const void*);
 // Immediate mode (compatibility profile)
 extern void (*glBegin)(unsigned int);
 extern void (*glEnd)(void);
+extern void (*glVertex2f)(float, float);
 extern void (*glVertex3f)(float, float, float);
 extern void (*glVertex3fv)(const float*);
 extern void (*glColor3f)(float, float, float);

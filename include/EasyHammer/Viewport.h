@@ -48,9 +48,17 @@ public:
     float fov = 60.f;
     float orthoSize = 256.f;
 
+    // Last frame's view / projection matrices (for gizmo screen-space math)
+    glm::mat4 view = glm::mat4(1.f);
+    glm::mat4 proj = glm::mat4(1.f);
+
     // 3D fly controls
     float yaw = 0.f;
     float pitch = 0.f;
+
+    // Access the last-computed matrices (used for gizmo screen-space projection)
+    const glm::mat4& GetViewMatrix() const { return view; }
+    const glm::mat4& GetProjMatrix() const { return proj; }
 
 private:
     Type type_;

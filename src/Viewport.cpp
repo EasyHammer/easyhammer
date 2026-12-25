@@ -138,10 +138,10 @@ void Viewport::DrawPerspective3D() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
 
-    glm::mat4 proj = glm::perspective(glm::radians(fov),
-                                      (float)lastSize_.width / (float)lastSize_.height,
-                                      0.1f, 4096.f);
-    glm::mat4 view = glm::lookAt(eye, target, up);
+    proj = glm::perspective(glm::radians(fov),
+                            (float)lastSize_.width / (float)lastSize_.height,
+                            0.1f, 4096.f);
+    view = glm::lookAt(eye, target, up);
 
     // Draw axes at origin
     DrawAxes();
@@ -191,7 +191,7 @@ void Viewport::Draw2DOrtho() {
 
     // Build an orthographic projection matching the viewport type
     float half = orthoSize * 0.5f;
-    glm::mat4 proj;
+    proj = glm::mat4(1.f);
     if (type_ == Type::TopXY) {
         proj = glm::ortho(-half, half, -half, half, -1.f, 1.f);
         // camera looks down -Z; X right, Y up on screen
@@ -202,7 +202,7 @@ void Viewport::Draw2DOrtho() {
         proj = glm::ortho(-half, half, -half, half, -1.f, 1.f);
     }
 
-    glm::mat4 view = glm::lookAt(eye, target, up);
+    view = glm::lookAt(eye, target, up);
 
     DrawGrid();
     DrawAxes();

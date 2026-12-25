@@ -10,6 +10,11 @@ void (*glClear)(unsigned int) = nullptr;
 void (*glEnable)(unsigned int) = nullptr;
 void (*glDisable)(unsigned int) = nullptr;
 void (*glViewport)(int, int, int, int) = nullptr;
+void (*glMatrixMode)(unsigned int) = nullptr;
+void (*glPushMatrix)(void) = nullptr;
+void (*glPopMatrix)(void) = nullptr;
+void (*glLoadIdentity)(void) = nullptr;
+void (*glOrtho)(double, double, double, double, double, double) = nullptr;
 void (*glLineWidth)(float) = nullptr;
 void (*glPointSize)(float) = nullptr;
 void (*glDepthFunc)(unsigned int) = nullptr;
@@ -45,6 +50,7 @@ void (*glDrawElements)(unsigned int, int, unsigned int, const void*) = nullptr;
 
 void (*glBegin)(unsigned int) = nullptr;
 void (*glEnd)(void) = nullptr;
+void (*glVertex2f)(float, float) = nullptr;
 void (*glVertex3f)(float, float, float) = nullptr;
 void (*glVertex3fv)(const float*) = nullptr;
 void (*glColor3f)(float, float, float) = nullptr;
@@ -68,6 +74,11 @@ bool InitGL() {
     LOAD(glEnable);
     LOAD(glDisable);
     LOAD(glViewport);
+    LOAD(glMatrixMode);
+    LOAD(glPushMatrix);
+    LOAD(glPopMatrix);
+    LOAD(glLoadIdentity);
+    LOAD(glOrtho);
     LOAD(glLineWidth);
     LOAD(glPointSize);
     LOAD(glDepthFunc);
@@ -103,6 +114,7 @@ bool InitGL() {
 
     LOAD(glBegin);
     LOAD(glEnd);
+    LOAD(glVertex2f);
     LOAD(glVertex3f);
     LOAD(glVertex3fv);
     LOAD(glColor3f);

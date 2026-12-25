@@ -108,6 +108,16 @@ private:
     void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
     void HandleCompileKey(const SDL_Keysym& key);
 
+    // Transform gizmo (translate) -- Milestone 2
+    enum class GizmoAxis { None, X, Y, Z };
+    bool UpdateGizmoInteraction();
+    void RenderTransformGizmo(Viewport& vp);
+    glm::vec2 ProjectToScreen(const glm::vec3& world, const Viewport& vp) const;
+    bool ScreenPointToAxisDistance(const glm::vec2& p0, const glm::vec2& p1,
+                                   const glm::vec2& mouse, float threshold,
+                                   float& outT) const;
+    static glm::vec3 GizmoAxisDir(GizmoAxis axis);
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
@@ -117,6 +127,21 @@ private:
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};
     Selection selection_;
+
+    // Selected brush id (for gizmo / transform)
+    uint32_t selectedBrushId_ = 0;
+
+    // Transform gizmo state (translate)
+    struct GizmoState {
+        GizmoAxis active = GizmoAxis::None;
+        bool dragging = false;
+        uint32_t targetId = 0;
+        bool isBrush = false;
+        glm::vec3 origin = glm::vec3(0.f);       // object origin at drag start
+        glm::vec2 dragStartScreen = glm::vec2(0.f);
+        glm::vec3 offset = glm::vec3(0.f);        // accumulated translation
+    };
+    GizmoState gizmo_;
 
     // Four viewports: TL=3D, TR=Top, BL=Front, BR=Side
     std::unique_ptr<Viewport> vp3D_;

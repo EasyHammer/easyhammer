@@ -231,6 +231,9 @@ void App::ProcessInput() {
     const float moveSpeed = 4.f;
     const float rotSpeed = 1.5f;
 
+    // Transform gizmo drag (Selection tool)
+    UpdateGizmoInteraction();
+
     int mx, my;
     Uint32 buttons = SDL_GetMouseState(&mx, &my);
     bool rmb = buttons & SDL_BUTTON(SDL_BUTTON_RIGHT);
@@ -605,6 +608,223 @@ void App::RenderPointfileLeaks(Viewport& vp) {
     glPointSize(1.f);
 }
 
+glm::vec3 App::GizmoAxisDir(App::GizmoAxis axis) {
+    switch (axis) {
+        case GizmoAxis::X: return glm::vec3(1.f, 0.f, 0.f);
+        case GizmoAxis::Y: return glm::vec3(0.f, 1.f, 0.f);
+        case GizmoAxis::Z: return glm::vec3(0.f, 0.f, 1.f);
+        default: return glm::vec3(0.f);
+    }
+}
+
+// Project a world-space point to ImGui display-space pixels using the
+// viewport's view/projection matrices.
+glm::vec2 App::ProjectToScreen(const glm::vec3& world, const Viewport& vp) const {
+    glm::vec4 clip = vp.GetProjMatrix() * vp.GetViewMatrix() * glm::vec4(world, 1.f);
+    if (clip.w == 0.f) return glm::vec2(-1e6f, -1e6f);
+    glm::vec3 ndc = glm::vec3(clip) / clip.w;
+    const ImGuiIO& io = ImGui::GetIO();
+    float x = (ndc.x * 0.5f + 0.5f) * io.DisplaySize.x;
+    float y = (1.f - (ndc.y * 0.5f + 0.5f)) * io.DisplaySize.y;
+    return glm::vec2(x, y);
+}
+
+// 2D point-to-segment distance (screen space). Returns true if within threshold,
+// with outT set to the closest-point parameter along the segment [0..1].
+bool App::ScreenPointToAxisDistance(const glm::vec2& p0, const glm::vec2& p1,
+                                    const glm::vec2& mouse, float threshold,
+                                    float& outT) const {
+    glm::vec2 d = p1 - p0;
+    float len2 = glm::dot(d, d);
+    if (len2 == 0.f) { outT = 0.f; return glm::length(mouse - p0) <= threshold; }
+    outT = glm::clamp(glm::dot(mouse - p0, d) / len2, 0.f, 1.f);
+    glm::vec2 closest = p0 + d * outT;
+    return glm::length(mouse - closest) <= threshold;
+}
+
+void App::RenderTransformGizmo(Viewport& vp) {
+    // Determine gizmo origin: current dragged position if dragging, else target origin
+    glm::vec3 origin = gizmo_.origin;
+    if (gizmo_.dragging && gizmo_.active != GizmoAxis::None)
+        origin = gizmo_.origin + gizmo_.offset;
+
+    const float axisLen = 64.f;
+    const int arrowSegs = 8;
+    const float arrowHead = 8.f;
+
+    // Save matrix state, switch to screen-space ortho
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    const ImGuiIO& io = ImGui::GetIO();
+    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(3.f);
+
+    // Draw axes as screen-space lines
+    glm::vec2 sOrigin = ProjectToScreen(origin, vp);
+    bool drewAny = false;
+    for (int i = 0; i < 3; ++i) {
+        GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
+        glm::vec3 dir = GizmoAxisDir(axis);
+        glm::vec2 sEnd = ProjectToScreen(origin + dir * axisLen, vp);
+        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) continue; // behind camera
+
+        glm::vec3 color = (gizmo_.active == axis) ? glm::vec3(1.f) : glm::vec3(0.4f);
+        switch (axis) {
+            case GizmoAxis::X: color = (gizmo_.active == axis) ? glm::vec3(1.f, 0.6f, 0.f) : glm::vec3(1.f, 0.f, 0.f); break;
+            case GizmoAxis::Y: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 1.f, 0.f) : glm::vec3(0.f, 1.f, 0.f); break;
+            case GizmoAxis::Z: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 0.6f, 1.f) : glm::vec3(0.f, 0.f, 1.f); break;
+            default: break;
+        }
+        glColor3f(color.x, color.y, color.z);
+        glBegin(GL_LINES);
+        glVertex2f(sOrigin.x, sOrigin.y);
+        glVertex2f(sEnd.x, sEnd.y);
+        glEnd();
+        drewAny = true;
+    }
+
+    // Draw origin marker
+    glPointSize(6.f);
+    glColor3f(1.f, 1.f, 1.f);
+    glBegin(GL_POINTS);
+    glVertex2f(sOrigin.x, sOrigin.y);
+    glEnd();
+    glPointSize(1.f);
+
+    glEnable(GL_DEPTH_TEST);
+
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    (void)drewAny;
+}
+
+bool App::UpdateGizmoInteraction() {
+    if (activeTool_ != ToolType::Selection) {
+        gizmo_.dragging = false;
+        gizmo_.active = GizmoAxis::None;
+        return false;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureMouse) return false;
+
+    // Determine the single selected target (brush or entity)
+    glm::vec3 targetOrigin;
+    bool haveTarget = false;
+    bool isBrush = false;
+    uint32_t targetId = 0;
+
+    const auto& sel = selection_.GetSelected();
+    if (sel.size() == 1) {
+        uint32_t id = *sel.begin();
+        for (const auto& b : brushes_) {
+            if (b.id == id) {
+                AABB box = b.ComputeBounds();
+                if (!box.IsEmpty()) { targetOrigin = box.Center(); haveTarget = true; isBrush = true; targetId = id; }
+                break;
+            }
+        }
+        if (!haveTarget) {
+            for (const auto& e : entities_) {
+                if (e.id == id) { targetOrigin = e.origin; haveTarget = true; isBrush = false; targetId = id; break; }
+            }
+        }
+    }
+
+    if (!haveTarget) {
+        gizmo_.dragging = false;
+        gizmo_.active = GizmoAxis::None;
+        return false;
+    }
+
+    // (Re)initialize gizmo when target changes
+    if (!gizmo_.dragging && gizmo_.targetId != targetId) {
+        gizmo_ = GizmoState();
+        gizmo_.targetId = targetId;
+        gizmo_.isBrush = isBrush;
+        gizmo_.origin = targetOrigin;
+    }
+
+    Viewport* vp = vp3D_.get();
+    const float axisLen = 64.f;
+    glm::vec3 axes[3] = { {axisLen,0,0}, {0,axisLen,0}, {0,0,axisLen} };
+
+    glm::vec2 sOrigin = ProjectToScreen(targetOrigin, *vp);
+
+    // Detect hover over an axis
+    GizmoAxis hover = GizmoAxis::None;
+    const float threshold = 14.f;
+    for (int i = 0; i < 3; ++i) {
+        glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
+        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) continue;
+        float t = 0.f;
+        if (ScreenPointToAxisDistance(sOrigin, sEnd, glm::vec2(io.MousePos.x, io.MousePos.y), threshold, t)) {
+            hover = static_cast<GizmoAxis>(i + 1);
+        }
+    }
+
+    // Start / continue drag
+    if (io.MouseDown[0]) {
+        if (!gizmo_.dragging && hover != GizmoAxis::None) {
+            gizmo_.dragging = true;
+            gizmo_.active = hover;
+            gizmo_.dragStartScreen = glm::vec2(io.MousePos.x, io.MousePos.y);
+            gizmo_.offset = glm::vec3(0.f);
+        }
+    } else {
+        gizmo_.dragging = false;
+        gizmo_.active = GizmoAxis::None;
+    }
+
+    // Apply translation while dragging
+    if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
+        glm::vec2 delta = glm::vec2(io.MousePos.x, io.MousePos.y) - gizmo_.dragStartScreen;
+        glm::vec3 dir = GizmoAxisDir(gizmo_.active);
+        glm::vec2 sEnd = ProjectToScreen(targetOrigin + dir * axisLen, *vp);
+        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) return true;
+        glm::vec2 axisDir2D = glm::normalize(sEnd - sOrigin);
+        float dist = glm::dot(delta, axisDir2D);
+        float screenLen = glm::length(sEnd - sOrigin);
+        float scale = (screenLen > 0.f) ? (axisLen / screenLen) : 1.f;
+        gizmo_.offset = dir * (dist * scale);
+
+        glm::vec3 curPos = gizmo_.origin + gizmo_.offset;
+        if (isBrush) {
+            for (auto& b : brushes_) {
+                if (b.id == targetId) {
+                    AABB box = b.ComputeBounds();
+                    glm::vec3 halfSize = box.Size() * 0.5f;
+                    glm::vec3 minP = curPos - halfSize;
+                    glm::vec3 maxP = curPos + halfSize;
+                    b.planes.clear();
+                    b.faceTextures.clear();
+                    b.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
+                    b.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), maxP.x));
+                    b.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
+                    b.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), maxP.y));
+                    b.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
+                    b.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), maxP.z));
+                    for (int i = 0; i < 6; ++i) b.faceTextures.push_back("tools/toolstrigger");
+                    break;
+                }
+            }
+        } else {
+            for (auto& e : entities_) {
+                if (e.id == targetId) { e.origin = curPos; break; }
+            }
+        }
+    }
+
+    return gizmo_.dragging;
+}
+
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
@@ -703,12 +923,15 @@ void App::RenderViewports() {
     RenderLaserBeams(*vp3D_);
     RenderFunnelBridgePreviews(*vp3D_);
     RenderCordonBounds(*vp3D_);
-
-    // Pointfile leak visualizer — render in all 4 viewports (3D + 2D)
     RenderPointfileLeaks(*vp3D_);
     RenderPointfileLeaks(*vpTop_);
     RenderPointfileLeaks(*vpFront_);
     RenderPointfileLeaks(*vpSide_);
+
+    // Transform gizmo (Selection tool) — rendered into the 3D viewport
+    if (activeTool_ == ToolType::Selection) {
+        RenderTransformGizmo(*vp3D_);
+    }
 
     // Block tool drag feedback
     if (activeTool_ == ToolType::Block && blockTool_.active) {
