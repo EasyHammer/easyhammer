@@ -33,6 +33,8 @@ extern "C" {
 #define GL_STATIC_DRAW            0x88E4
 #define GL_TRIANGLES              0x0004
 #define GL_LINE_LOOP              0x0002
+#define GL_LINE_STRIP             0x0003
+#define GL_POINTS                 0x0000
 #define GL_UNSIGNED_SHORT         0x1403
 #define GL_FALSE                  0
 #define GL_TRUE                   1
@@ -55,6 +57,7 @@ extern void (*glEnable)(unsigned int);
 extern void (*glDisable)(unsigned int);
 extern void (*glViewport)(int, int, int, int);
 extern void (*glLineWidth)(float);
+extern void (*glPointSize)(float);
 extern void (*glDepthFunc)(unsigned int);
 extern void (*glFrontFace)(unsigned int);
 extern void (*glCullFace)(unsigned int);

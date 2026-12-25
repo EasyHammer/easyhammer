@@ -8,6 +8,8 @@
 #include "EasyHammer/SteamDetection.h"
 #include "EasyHammer/VPKMount.h"
 #include "EasyHammer/FGDParse.h"
+#include "EasyHammer/EntityIO.h"
+#include "EasyHammer/Compile.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -93,6 +95,16 @@ private:
     void LoadTextures();
     void RenderAssetBrowser();
 
+    // Milestone 4: entity I/O, helpers, compile
+    void RenderEntityLinks(Viewport& vp);
+    void RenderTrajectoryArcs(Viewport& vp);
+    void RenderLaserBeams(Viewport& vp);
+    void RenderFunnelBridgePreviews(Viewport& vp);
+    void RenderCordonBounds(Viewport& vp);
+    void RenderCompileDialog();
+    void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
+    void HandleCompileKey(const SDL_Keysym& key);
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
@@ -123,7 +135,32 @@ private:
     std::string selectedTexture_;              // currently selected texture
     std::string selectedEntityClass_;          // currently selected entity class
 
+    // --- Placed entities (Milestone 4) ---
+    struct PlacedEntity {
+        uint32_t id = 0;
+        std::string className;
+        glm::vec3 origin = glm::vec3(0.f);
+        std::string targetname;
+    };
+    std::vector<PlacedEntity> entities_;
+    EntityIO entityIO_;
+
     uint32_t nextBrushId_ = 1;
+
+    // --- Compile / Run Map (Milestone 4) ---
+    MapCompiler mapCompiler_;
+    bool compileDialogOpen_ = false;
+    bool compiling_ = false;
+    std::vector<CompileResult> compileResults_;
+    std::string compileLog_;
+    char compileMapName_[64] = "chapter0";
+    int compilePresetIdx_ = 1;  // 0=Fast, 1=Full, 2=HDR
+    bool runVbsp_ = true, runVvis_ = true, runVrad_ = true;
+
+    // Cordon bounds
+    glm::vec3 cordonMin = glm::vec3(-512.f);
+    glm::vec3 cordonMax = glm::vec3(512.f);
+    bool cordonEnabled_ = false;
 
     // UI state
     bool showWireframe_ = false;

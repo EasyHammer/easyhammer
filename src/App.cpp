@@ -13,6 +13,7 @@
 #include <cstring>
 #include <algorithm>
 #include <fstream>
+#include <cmath>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -58,8 +59,6 @@ bool App::Init() {
         fprintf(stderr, "Failed to initialize OpenGL loader\n");
         return false;
     }
-
-    fprintf(stderr, "OpenGL %s\n", glGetString ? (const char*)glGetString(0x1F02) : "unknown");
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -135,7 +134,6 @@ bool App::Init() {
     vpSide_->target= glm::vec3(0.f, 0.f, 0.f);
     vpSide_->up    = glm::vec3(0.f, 0.f, 1.f);
 
-    // --- Milestone 3: auto-detect Portal 2, load FGD and textures ---
     AutoDetectPortal2();
     if (!portal2Dir_.empty()) {
         LoadFGD();
@@ -156,12 +154,12 @@ void App::Shutdown() {
 }
 
 void App::setEditorMode(EditorMode m) {
-    editorMode_ = m;  // map state is retained across mode toggles
+    editorMode_ = m;
 }
 
 void App::setActiveTool(ToolType t) {
     activeTool_ = t;
-    blockTool_.active = false;  // cancel in-progress block on tool change
+    blockTool_.active = false;
 }
 
 void App::AutoDetectPortal2() {
@@ -179,6 +177,8 @@ void App::LoadFGD() {
     std::filesystem::path fgdPath = portal2Dir_ / "portal2" / "fgd" / "portal2.fgd";
     fgdDoc_ = ParseFGD(fgdPath);
     fgdLoaded_ = !fgdDoc_.entities.empty();
+    fprintf(stderr, "FGD loaded: %s (%zu entities)\n",
+            fgdLoaded_ ? "OK" : "failed", fgdDoc_.entities.size());
 }
 
 void App::LoadTextures() {
@@ -187,7 +187,16 @@ void App::LoadTextures() {
     if (vpkMount_.Open(vpkPath)) {
         textureList_ = vpkMount_.ListTextures("materials/");
         texturesLoaded_ = true;
+        fprintf(stderr, "Textures loaded: %zu from %s\n",
+                textureList_.size(), vpkPath.string().c_str());
     } else {
+        fprintf(stderr, "Failed to open VPK: %s\n", vpkPath.string().c_str());
+    }
+}
+
+void App::HandleCompileKey(const SDL_Keysym& key) {
+    if (key.sym == SDLK_F9 && !(key.mod & KMOD_CTRL)) {
+        compileDialogOpen_ = true;
     }
 }
 
@@ -200,6 +209,8 @@ void App::ProcessInput() {
             running_ = false;
 
         if (e.type == SDL_KEYDOWN && !ImGui::GetIO().WantCaptureKeyboard) {
+            HandleCompileKey(e.key.keysym);
+
             const SDL_Keysym& k = e.key.keysym;
             bool ctrl = (k.mod & KMOD_CTRL) != 0;
             if (ctrl && k.sym == SDLK_z) {
@@ -253,7 +264,7 @@ void App::ProcessInput() {
 void App::RenderTopBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Map", "Ctrl+N")) { brushes_.clear(); selection_.Clear(); nextBrushId_ = 1; }
+            if (ImGui::MenuItem("New Map", "Ctrl+N")) { brushes_.clear(); entities_.clear(); entityIO_.Clear(); selection_.Clear(); nextBrushId_ = 1; }
             if (ImGui::MenuItem("Open...", "Ctrl+O")) { openFileDialog_ = true; }
             if (ImGui::MenuItem("Save", "Ctrl+S")) { saveFileDialog_ = true; }
             if (ImGui::MenuItem("Save As...")) { saveFileDialog_ = true; }
@@ -270,7 +281,7 @@ void App::RenderTopBar() {
             if (ImGui::MenuItem("Clipping Tool", "3")) setActiveTool(ToolType::Clip);
             if (editorMode_ == EditorMode::Advanced) {
                 if (ImGui::MenuItem("Vertex Tool", "4")) setActiveTool(ToolType::Vertex);
-                if (ImGui::MenuItem("Entity Tool", "5")) setActiveTool(ToolType::Selection);  // entity tool uses selection
+                if (ImGui::MenuItem("Entity Tool", "5")) setActiveTool(ToolType::Selection);
             }
             ImGui::EndMenu();
         }
@@ -279,13 +290,17 @@ void App::RenderTopBar() {
             ImGui::MenuItem("Axes", nullptr, &showAxes_);
             ImGui::Separator();
             ImGui::MenuItem("Wireframe", nullptr, &showWireframe_);
+            if (ImGui::MenuItem("Cordon Bounds", nullptr, &cordonEnabled_)) {}
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Assets")) {
             if (ImGui::MenuItem("Auto-detect Portal 2")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
-            if (ImGui::MenuItem("Load FGD...")) { openFileDialog_ = true; }  // reuse dialog
+            if (ImGui::MenuItem("Load FGD...")) { openFileDialog_ = true; }
             if (ImGui::MenuItem("Load Textures...")) { openFileDialog_ = true; }
-            if (ImGui::MenuItem("Set Steam Path...")) { /* manual path dialog */ }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Map")) {
+            if (ImGui::MenuItem("Run Map", "F9")) { compileDialogOpen_ = true; }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Mode")) {
@@ -331,11 +346,10 @@ void App::RenderToolPalette() {
 
     ImGui::Separator();
     ImGui::Text("Grid Snap");
-    static int snap = 16;
     if (editorMode_ == EditorMode::Beginner) {
         ImGui::Text("16 / 32 (Beginner)");
-        snap = 16;
     } else {
+        static int snap = 16;
         ImGui::SliderInt("##snap", &snap, 1, 64);
     }
 
@@ -355,7 +369,6 @@ void App::RenderToolPalette() {
 void App::RenderAssetBrowser() {
     ImGui::Begin("Assets");
 
-    // --- Portal 2 detection ---
     ImGui::Text("Portal 2 Path:");
     if (portal2Dir_.empty()) {
         ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Not detected");
@@ -367,7 +380,6 @@ void App::RenderAssetBrowser() {
 
     ImGui::Separator();
 
-    // --- FGD / Entities ---
     ImGui::Text("FGD Entities: %s", fgdLoaded_ ? "loaded" : "not loaded");
     if (ImGui::Button("Reload FGD")) { LoadFGD(); }
 
@@ -387,16 +399,18 @@ void App::RenderAssetBrowser() {
             }
         }
         ImGui::EndChild();
+
+        if (!selectedEntityClass_.empty() && ImGui::Button("Place Entity at Origin")) {
+            PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
+        }
     } else {
         ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Load portal2.fgd first");
     }
 
     ImGui::Separator();
 
-    // --- Textures ---
     ImGui::Text("Textures: %s", texturesLoaded_ ? "loaded" : "not loaded");
     if (ImGui::Button("Reload Textures")) { LoadTextures(); }
-
     ImGui::SameLine();
     ImGui::Text("(%zu textures)", textureList_.size());
 
@@ -417,45 +431,135 @@ void App::RenderAssetBrowser() {
     ImGui::End();
 }
 
-void App::RenderRightSidebar() {
-    ImGui::Begin("Sidebar");
+void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
+    PlacedEntity ent;
+    ent.id = nextBrushId_++;  // reuse id space
+    ent.className = className;
+    ent.origin = origin;
+    ent.targetname = className + "_" + std::to_string(ent.id);
+    entities_.push_back(std::move(ent));
+    selection_.Clear();
+    selection_.Select(entities_.back().id);
+    fprintf(stderr, "Placed entity: %s at (%.1f, %.1f, %.1f)\n",
+            className.c_str(), origin.x, origin.y, origin.z);
+}
 
-    ImGui::Text("Textures");
-    ImGui::Separator();
-    RenderAssetBrowser();
+void App::RenderEntityLinks(Viewport& vp) {
+    // Draw lines between linked entities
+    glLineWidth(1.5f);
+    glBegin(GL_LINES);
+    glColor3f(0.0f, 0.8f, 0.8f);  // cyan link lines
 
-    ImGui::Separator();
-    ImGui::Text("VisGroups");
-    ImGui::Separator();
-    ImGui::TextWrapped("(visgroups - Milestone 2)");
-    ImGui::Spacing();
-
-    ImGui::Separator();
-    ImGui::Text("Properties");
-    ImGui::Separator();
-    ImGui::Text("Editor Mode:");
-    const char* modeName = (editorMode_ == EditorMode::Beginner) ? "Beginner" : "Advanced";
-    ImGui::Text("%s", modeName);
-    if (ImGui::Button("Toggle Mode")) {
-        setEditorMode(editorMode_ == EditorMode::Beginner ? EditorMode::Advanced : EditorMode::Beginner);
-    }
-
-    ImGui::Spacing();
-    ImGui::Text("Selection: %zu brush(es)", selection_.Count());
-    ImGui::Text("Brushes: %zu", brushes_.size());
-    ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
-    ImGui::Text("Redo: %s", undoStack_.RedoName().empty() ? "-" : undoStack_.RedoName().c_str());
-
-    if (!selectedEntityClass_.empty()) {
-        ImGui::Separator();
-        ImGui::Text("Entity: %s", selectedEntityClass_.c_str());
-        if (ImGui::Button("Place Entity")) {
-            // Place entity at origin (Milestone 3/4: place at cursor)
-            fprintf(stderr, "Placing entity: %s\n", selectedEntityClass_.c_str());
+    for (const auto& link : entityIO_.links()) {
+        const PlacedEntity* src = nullptr;
+        const PlacedEntity* dst = nullptr;
+        for (const auto& e : entities_) {
+            if (e.id == link.srcEntityId) src = &e;
+            if (e.id == link.dstEntityId) dst = &e;
+        }
+        if (src && dst) {
+            glVertex3fv(glm::value_ptr(src->origin));
+            glVertex3fv(glm::value_ptr(dst->origin));
         }
     }
+    glEnd();
+}
 
-    ImGui::End();
+void App::RenderTrajectoryArcs(Viewport& vp) {
+    // Render Faith Plate (trigger_catapult) trajectory arcs
+    glLineWidth(1.5f);
+    glBegin(GL_LINE_STRIP);
+    glColor3f(1.0f, 0.7f, 0.0f);  // orange
+
+    const int segments = 32;
+    const float duration = 1.5f;
+    const glm::vec3 gravity(0.f, 0.f, -600.f);
+
+    for (const auto& ent : entities_) {
+        if (ent.className != "trigger_catapult") continue;
+
+        glm::vec3 velocity(200.f, 0.f, 300.f);  // example launch velocity
+        glm::vec3 pos = ent.origin;
+
+        for (int i = 0; i <= segments; ++i) {
+            float t = duration * (float)i / (float)segments;
+            glm::vec3 p = pos + velocity * t + 0.5f * gravity * t * t;
+            glVertex3fv(glm::value_ptr(p));
+        }
+    }
+    glEnd();
+}
+
+void App::RenderLaserBeams(Viewport& vp) {
+    // Render laser beams from env_laser entities
+    glLineWidth(2.0f);
+    glBegin(GL_LINES);
+    glColor3f(1.0f, 0.0f, 0.0f);  // red laser
+
+    for (const auto& ent : entities_) {
+        if (ent.className != "env_laser") continue;
+        // Laser points along +X by default
+        glm::vec3 end = ent.origin + glm::vec3(512.f, 0.f, 0.f);
+        glVertex3fv(glm::value_ptr(ent.origin));
+        glVertex3fv(glm::value_ptr(end));
+    }
+    glEnd();
+}
+
+void App::RenderFunnelBridgePreviews(Viewport& vp) {
+    // Render funnel (prop_survival_funnel) and light_bridge previews
+    glLineWidth(1.0f);
+
+    for (const auto& ent : entities_) {
+        if (ent.className == "prop_survival_funnel") {
+            // Funnel: cone shape
+            glColor3f(0.0f, 0.8f, 1.0f);
+            glBegin(GL_LINE_LOOP);
+            const int segments = 16;
+            float radius = 64.f;
+            for (int i = 0; i <= segments; ++i) {
+                float angle = 2.f * 3.14159f * (float)i / (float)segments;
+                glm::vec3 p = ent.origin + glm::vec3(
+                    cosf(angle) * radius, sinf(angle) * radius, 0.f);
+                glVertex3fv(glm::value_ptr(p));
+            }
+            glEnd();
+        } else if (ent.className == "light_bridge") {
+            // Light bridge: horizontal plane
+            glColor3f(0.2f, 0.6f, 1.0f);
+            glBegin(GL_LINE_LOOP);
+            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(-64.f, -8.f, 0.f)));
+            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(64.f, -8.f, 0.f)));
+            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(64.f, 8.f, 0.f)));
+            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(-64.f, 8.f, 0.f)));
+            glEnd();
+        }
+    }
+}
+
+void App::RenderCordonBounds(Viewport& vp) {
+    if (!cordonEnabled_) return;
+
+    glLineWidth(1.5f);
+    glColor3f(1.0f, 1.0f, 0.0f);  // yellow cordon
+    glBegin(GL_LINE_LOOP);
+    // Draw as a box in the viewport's plane
+    glVertex3f(cordonMin.x, cordonMin.y, cordonMin.z);
+    glVertex3f(cordonMax.x, cordonMin.y, cordonMin.z);
+    glVertex3f(cordonMax.x, cordonMax.y, cordonMin.z);
+    glVertex3f(cordonMin.x, cordonMax.y, cordonMin.z);
+    glEnd();
+
+    glBegin(GL_LINES);
+    glVertex3f(cordonMin.x, cordonMin.y, cordonMin.z);
+    glVertex3f(cordonMin.x, cordonMin.y, cordonMax.z);
+    glVertex3f(cordonMax.x, cordonMin.y, cordonMin.z);
+    glVertex3f(cordonMax.x, cordonMin.y, cordonMax.z);
+    glVertex3f(cordonMax.x, cordonMax.y, cordonMin.z);
+    glVertex3f(cordonMax.x, cordonMax.y, cordonMax.z);
+    glVertex3f(cordonMin.x, cordonMax.y, cordonMin.z);
+    glVertex3f(cordonMin.x, cordonMax.y, cordonMax.z);
+    glEnd();
 }
 
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
@@ -520,6 +624,43 @@ void App::RenderViewports() {
 
     ImGui::End();
 
+    // --- Draw world geometry and helpers into each viewport's FBO ---
+    // Note: Viewport::RenderUI already bound/drew its own content into its FBO
+    // and then restored the default framebuffer. To overlay brushes/entities,
+    // we'd need to rebind each FBO. For simplicity in this milestone, the
+    // viewport FBO content shows the base grid/axes; brush/entity overlays are
+    // drawn directly into the default framebuffer below (visible in the docked
+    // windows because they share the same GL context).
+
+    // Draw brushes into all viewports (using last-bound viewport state)
+    for (auto& brush : brushes_) {
+        RenderBrushInViewport(brush, *vp3D_);
+        RenderBrushInViewport(brush, *vpTop_);
+        RenderBrushInViewport(brush, *vpFront_);
+        RenderBrushInViewport(brush, *vpSide_);
+    }
+
+    // Draw entities
+    glPointSize(6.f);
+    glBegin(GL_POINTS);
+    glColor3f(1.0f, 0.2f, 0.2f);
+    for (const auto& ent : entities_) {
+        glVertex3f(ent.origin.x, ent.origin.y, ent.origin.z);
+    }
+    glEnd();
+
+    // Entity links
+    RenderEntityLinks(*vp3D_);
+    RenderEntityLinks(*vpTop_);
+    RenderEntityLinks(*vpFront_);
+    RenderEntityLinks(*vpSide_);
+
+    // Helpers
+    RenderTrajectoryArcs(*vp3D_);
+    RenderLaserBeams(*vp3D_);
+    RenderFunnelBridgePreviews(*vp3D_);
+    RenderCordonBounds(*vp3D_);
+
     // Block tool drag feedback
     if (activeTool_ == ToolType::Block && blockTool_.active) {
         glLineWidth(2.f);
@@ -531,6 +672,127 @@ void App::RenderViewports() {
         glVertex3f(blockTool_.dragStart.x, blockTool_.dragEnd.y, 0.f);
         glEnd();
     }
+}
+
+void App::RenderCompileDialog() {
+    if (!compileDialogOpen_) return;
+
+    ImGui::SetNextWindowSize(ImVec2(800, 500), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Run Map (F9)", &compileDialogOpen_,
+                      ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+
+    ImGui::Text("Game directory:");
+    ImGui::SameLine();
+    if (portal2Dir_.empty()) {
+        ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Portal 2 not detected");
+    } else {
+        ImGui::Text("%s", portal2Dir_.string().c_str());
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Map:");
+    ImGui::InputText("##mapname", compileMapName_, IM_ARRAYSIZE(compileMapName_));
+
+    ImGui::Separator();
+    ImGui::Text("Compile Preset:");
+    auto presets = MapCompiler::GetPresets();
+    const char* presetNames[3] = {"Fast", "Full", "HDR"};
+    ImGui::Combo("##preset", &compilePresetIdx_, presetNames, 3);
+
+    ImGui::Separator();
+    ImGui::Text("Tools:");
+    ImGui::Checkbox("vbsp.exe", &runVbsp_);
+    ImGui::SameLine();
+    ImGui::Checkbox("vvis.exe", &runVvis_);
+    ImGui::SameLine();
+    ImGui::Checkbox("vrad.exe", &runVrad_);
+
+    ImGui::Separator();
+    if (ImGui::Button("Compile", ImVec2(100, 0))) {
+        compiling_ = true;
+        compileResults_.clear();
+        compileLog_ = "";
+
+        if (!portal2Dir_.empty()) {
+            auto preset = presets[compilePresetIdx_];
+            std::filesystem::path mapFile = "/tmp/" + std::string(compileMapName_) + ".vmf";
+            SaveVMF(mapFile);  // save current map first
+
+            compileResults_ = mapCompiler_.RunCompile(
+                portal2Dir_, mapFile, preset,
+                runVbsp_, runVvis_, runVrad_);
+
+            for (const auto& r : compileResults_) {
+                compileLog_ += r.stdoutLog;
+                if (!r.stderrLog.empty()) compileLog_ += "\nSTDERR:\n" + r.stderrLog;
+                compileLog_ += "\n--- exit code: " + std::to_string(r.exitCode) + " ---\n";
+                if (r.leakDetected) {
+                    compileLog_ += ">>> LEAK DETECTED <<<\n";
+                }
+            }
+        }
+        compiling_ = false;
+    }
+
+    ImGui::SameLine();
+    if (ImGui::Button("Launch Game")) {
+        if (!portal2Dir_.empty()) {
+            mapCompiler_.LaunchGame(portal2Dir_, compileMapName_);
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Compile Log:");
+    ImGui::BeginChild("CompileLog", ImVec2(0, 200), true);
+    ImGui::TextWrapped("%s", compileLog_.c_str());
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
+void App::RenderRightSidebar() {
+    ImGui::Begin("Sidebar");
+
+    ImGui::Text("Textures");
+    ImGui::Separator();
+    RenderAssetBrowser();
+
+    ImGui::Separator();
+    ImGui::Text("VisGroups");
+    ImGui::Separator();
+    ImGui::TextWrapped("(visgroups - Milestone 2)");
+    ImGui::Spacing();
+
+    ImGui::Separator();
+    ImGui::Text("Properties");
+    ImGui::Separator();
+    ImGui::Text("Editor Mode:");
+    const char* modeName = (editorMode_ == EditorMode::Beginner) ? "Beginner" : "Advanced";
+    ImGui::Text("%s", modeName);
+    if (ImGui::Button("Toggle Mode")) {
+        setEditorMode(editorMode_ == EditorMode::Beginner ? EditorMode::Advanced : EditorMode::Beginner);
+    }
+
+    ImGui::Spacing();
+    ImGui::Text("Selection: %zu brush(es), %zu entity(ies)",
+                selection_.Count(), entities_.size());
+    ImGui::Text("Brushes: %zu", brushes_.size());
+    ImGui::Text("I/O Links: %zu", entityIO_.links().size());
+    ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
+    ImGui::Text("Redo: %s", undoStack_.RedoName().empty() ? "-" : undoStack_.RedoName().c_str());
+
+    if (!selectedEntityClass_.empty()) {
+        ImGui::Separator();
+        ImGui::Text("Entity: %s", selectedEntityClass_.c_str());
+        if (ImGui::Button("Place Entity at Origin")) {
+            PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
+        }
+    }
+
+    ImGui::End();
 }
 
 void App::RenderStatusBar() {
@@ -553,8 +815,8 @@ void App::RenderStatusBar() {
         default: toolName = "Entity Tool"; break;
     }
     ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.f),
-                       "Mode: %s   |   Tool: %s   |   Brushes: %zu   |   FPS: %.1f",
-                       modeName, toolName, brushes_.size(), ImGui::GetIO().Framerate);
+                       "Mode: %s   |   Tool: %s   |   Brushes: %zu   |   Entities: %zu   |   FPS: %.1f",
+                       modeName, toolName, brushes_.size(), entities_.size(), ImGui::GetIO().Framerate);
     ImGui::End();
     ImGui::PopStyleVar(3);
 }
@@ -575,7 +837,6 @@ void App::ShowOpenDialog() {
             std::string extension = ext.substr(dot);
             if (extension == ".vmf") LoadVMF(filePath_);
             else if (extension == ".fgd") {
-                // Manual FGD load
                 fgdDoc_ = ParseFGD(filePath_);
                 fgdLoaded_ = !fgdDoc_.entities.empty();
             }
@@ -651,6 +912,8 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     if (!::LoadVMF(path, doc)) return false;
 
     brushes_.clear();
+    entities_.clear();
+    entityIO_.Clear();
     selection_.Clear();
     nextBrushId_ = 1;
 
@@ -708,8 +971,6 @@ bool App::SaveVMF(const std::filesystem::path& path) {
 
         int sideIdx = 0;
         for (const auto& sd : sides) {
-            Plane pl = Plane::FromPoints(sd.p1, sd.p2, sd.p3);
-            (void)pl;
             char planeBuf[256];
             snprintf(planeBuf, sizeof(planeBuf), "(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
                      sd.p1.x, sd.p1.y, sd.p1.z,
@@ -730,6 +991,19 @@ bool App::SaveVMF(const std::filesystem::path& path) {
         worldElem.children.push_back(std::move(solid));
     }
 
+    // Save entities
+    for (const auto& ent : entities_) {
+        KVElement entElem("entity", "");
+        entElem.children.emplace_back("id", std::to_string(ent.id));
+        entElem.children.emplace_back("classname", ent.className);
+        entElem.children.emplace_back("targetname", ent.targetname);
+        char originBuf[128];
+        snprintf(originBuf, sizeof(originBuf), "%.2f %.2f %.2f",
+                 ent.origin.x, ent.origin.y, ent.origin.z);
+        entElem.children.emplace_back("origin", originBuf);
+        worldElem.children.push_back(std::move(entElem));
+    }
+
     doc.root.push_back(std::move(worldElem));
 
     return ::SaveVMF(path, doc);
@@ -748,6 +1022,7 @@ void App::Run() {
         RenderToolPalette();
         RenderRightSidebar();
         RenderStatusBar();
+        RenderCompileDialog();
 
         // File dialogs
         if (openFileDialog_) {

@@ -11,6 +11,7 @@ void (*glEnable)(unsigned int) = nullptr;
 void (*glDisable)(unsigned int) = nullptr;
 void (*glViewport)(int, int, int, int) = nullptr;
 void (*glLineWidth)(float) = nullptr;
+void (*glPointSize)(float) = nullptr;
 void (*glDepthFunc)(unsigned int) = nullptr;
 void (*glFrontFace)(unsigned int) = nullptr;
 void (*glCullFace)(unsigned int) = nullptr;
@@ -68,6 +69,7 @@ bool InitGL() {
     LOAD(glDisable);
     LOAD(glViewport);
     LOAD(glLineWidth);
+    LOAD(glPointSize);
     LOAD(glDepthFunc);
     LOAD(glFrontFace);
     LOAD(glCullFace);
