@@ -1,95 +1,33 @@
 # AGENTS.md — EasyHammer Unified Map Editor
 
-## What was built
-A full-fledged, unified Hammer editor (EasyHammer) merging BEE2.4, TrenchBroom
-and rathammer into one program for making Portal 2 testing chambers. It is a
-Python/tkinter desktop application (matches BEE2.4's `ui_tk` stack) with:
+## Loop
+Never stop or ask confirmation. Build, test, fix errors, `git add -A && git commit && git push` after every milestone, then immediately start the next.
 
-- 4 viewports: Top / Front / Side 2D orthographic + 3D wireframe view
-- Entity browser with Portal 2 presets (func_button, prop_cube, door, elevator,
-  fizzler, lights, logic_relay, info_player_start, …)
-- Texture browser
-- BEE2.4 model browser: index a BEE2.4 folder, browse models, place them as
-  prop_dynamic entities in the map
-- Chamber prefabs: starter chamber, room, button panel, weighted cube, door,
-  elevator, fizzler field
-- Native `.map` <-> `.vmf` converter (`native_map_vmf.py`, pure Python,
-  bidirectional, round-trip verified)
-- Portal 2 VMF export + Quake .map export
-- Chamber validation (worldspawn, brushes, player start, lights)
-- Help system: user guide + official Valve docs links (VMF, entities, vbsp,
-  vrad, vvis, FGD, BEE2.4, TrenchBroom, RatHammer)
-- Cross-compile config Linux -> Windows: `build/easyhammer.spec` (PyInstaller),
-  `build/build_windows.sh`, `build/Dockerfile.windows`; Linux executable build
-  verified and runs under Xvfb
+## Cross-Compile (Linux -> Windows x64)
+Install `mingw-w64 cmake ninja-build git wine64 xvfb pkg-config`:
+`echo 2311 | sudo -S apt-get update && echo 2311 | sudo -S apt-get install -y mingw-w64 cmake ninja-build git wine64 xvfb pkg-config`
+Use a CMake `x86_64-w64-mingw32-g++` toolchain with `-static -static-libgcc -static-libstdc++` to build `build-win64/EasyHammer.exe` standalone.
 
-## Status (all done)
-- [x] Cloned EasyHammer/easyhammer (this repo) — https://github.com/EasyHammer/easyhammer.git
-- [x] Cloned BEE2.4 — https://github.com/EasyHammer/BEE2.4.git        -> ../BEE2.4
-- [x] Cloned TrenchBroom — https://github.com/TrenchBroom/TrenchBroom.git -> ../TrenchBroom
-- [x] Cloned rathammer — https://github.com/EasyHammer/rathammer.git      -> ../rathammer
-- [x] Created .gitignore (build artifacts + secrets, never commit secrets)
-- [x] Created PLAN.md (feature tracker)
-- [x] Native .map <-> .vmf converter + tests (test/)
-- [x] Unified Hammer Editor GUI (easyhammer/ package)
-- [x] Portal 2 entities + chamber prefabs + validation + export
-- [x] Help system + Valve docs + user guide
-- [x] Cross-compile config Linux -> Windows (build/)
-- [x] Committed everything to EasyHammer/easyhammer only
+## Tech Stack
+C++20, CMake `FetchContent` (`SDL2`, `glad`, `glm`, `imgui` docking branch, `sourcepp`: `kvpp`, `fgdpp`, `vpkpp`, `vtfpp`, `mdlpp`).
 
-## Original task instructions (addressed)
-Clone these repositories into your project folder:
-- https://github.com/EasyHammer/BEE2.4.git
-- https://github.com/EasyHammer/TrenchBroom.git
-- https://github.com/EasyHammer/rathammer.git
+## Glitch-Free Hammer++ CAD UI
+Render all 4 viewports to offscreen FBOs resized strictly on `ImGui::GetContentRegionAvail()` changes.
+Zero AI web-app slop: `0px` rounding, `1px` borders, `4px` padding, Hammer dark charcoal `#1E1E1E`, `#141414` 2D grids, RGB X/Y/Z axes.
 
-Merge ALL into one unified program for EASY and GOOD map making:
-- TrenchBroom/rathammer adapted to work great with Portal 2 map exporting and
-  building P2 testing chambers (Portal 2 entity presets, chamber prefabs,
-  VMF export, chamber validation) — implemented in easyhammer/ (the clones
-  themselves are NOT modified/committed to).
-- Native .map to .vmf converter added (`native_map_vmf.py`).
-- BEE2.4 added so you can see the models, add them into the map and create
-  elements (ModelBrowser + placed models as prop_dynamic entities).
-- Intuitive and easy to learn (tabs, prefabs, property panel, user guide).
-- Official Valve docs for help and user docs (Help > Valve Docs + User Guide).
-- Full source prepared (this repo).
-- Cross-compile config from Linux to Windows (build/).
+## Modes
+Global `EditorMode` (`Beginner` vs `Advanced`) toggle in menu/status bar without losing map state.
 
-Modify this AGENTS.md with more info you get along the way, create a PLAN.md
-too to keep track of features, dont commit to BEE2.4, TrenchBoom or RatHammer,
-only into this repository. You are signed in as the github account "justmat3j"
-with gh cli. Never commit any secrets or password/tokens. Make a .gitignore
-for build artifacts and more.
+## Milestones
+1. **Core & UI:** Init C++20 CMake + MinGW toolchain. Build Hammer 4-viewport dock layout: 3D Perspective (Top-Left, WASD+RMB fly, textured/shaded/wireframe), 2D Top X/Y (Top-Right), 2D Front Y/Z (Bottom-Left), 2D Side X/Z (Bottom-Right), Left Tool Palette, Top Bar, Right Sidebar (Textures, VisGroups, Properties), and Beginner/Advanced toggle. Cross-compile `EasyHammer.exe`, smoke-test with `xvfb-run wine64`, commit, push.
+2. **Geometry & VMF:** Brush/solid math, Undo/Redo stack, Selection/Transform gizmos, Block tool (drag 2D + Enter), Clipping tool, Vertex Manipulation (Advanced), lossless `.vmf` read/write (`kvpp`) + Win32 file dialogs. Unit test VMF round-trip & plane math, cross-compile, commit, push.
+3. **Portal 2 Assets & FGD:** Auto-detect Windows Steam Portal 2 path (Registry + `libraryfolders.vdf` + manual setting). Mount `pak01_dir.vpk` (`vpkpp`/`vtfpp`) for real textures in browser/3D view. Parse `portal2.fgd` (`fgdpp`) for Entity Tool & Properties (SmartEdit in Beginner vs Raw KeyValues/Flags in Advanced). Add Beginner Curated Palette (Walls, Cube, Button, Faith Plate, Laser, Funnel, Light Bridge, Exit Door, 16/32 grid snap). Cross-compile, test, commit, push.
+4. **I/O, Helpers & Compile:** Entity I/O editor + visual 2D/3D link lines (drag-to-connect in Beginner). Render Faith Plate (`trigger_catapult`) trajectory arcs, laser beams, funnel/bridge previews, `.lin` pointfile leak visualizer, and Cordon bounds. Add `F9` Run Map dialog executing Windows `vbsp.exe`, `vvis.exe`, `vrad.exe` via Win32 `CreateProcess` with Fast/Full/HDR presets, live stdout/stderr log, leak detection, and launching `portal2.exe -dev -console +map <mapname>`. Test, cross-compile, commit, push.
 
-## Repo locations (project folder: /mnt/Storage1/EasyHammer/)
+## Repo location
 - easyhammer (work + commit here): /mnt/Storage1/EasyHammer/repo
-- BEE2.4 (read only, do not commit): /mnt/Storage1/EasyHammer/BEE2.4
-- TrenchBroom (read only, do not commit): /mnt/Storage1/EasyHammer/TrenchBroom
-- rathammer (read only, do not commit): /mnt/Storage1/EasyHammer/rathammer
-
-## How to run
-```
-cd /mnt/Storage1/EasyHammer/repo
-python3 -m easyhammer          # needs a display (X11)
-# or run the verified Linux build:
-./dist/EasyHammer             # needs a display
-```
-Headless/CI:
-```
-Xvfb :99 -screen 0 1024x768x24 &
-DISPLAY=:99 python3 -m easyhammer
-```
-
-## Build (cross-compile Linux -> Windows)
-```
-cd /mnt/Storage1/EasyHammer/repo
-python3 -m PyInstaller build/easyhammer.spec   # Linux executable
-# Windows .exe: see build/build_windows.sh (Wine + Windows Python) or
-#               build/Dockerfile.windows
-```
 
 ## Auth
-- gh CLI logged in as justmat3j (token scopes: gist, read:org, repo, workflow)
+- gh CLI logged in as justmat3j
 - git user: justmat3j / justmat3j@users.noreply.github.com
 - NEVER commit secrets, passwords, or tokens
