@@ -1,0 +1,90 @@
+# =============================================================================
+# EasyHammer unified map editor
+# Build artifacts, IDE files, OS junk, and secrets must never be committed.
+# Only commit to this repository (EasyHammer/easyhammer).
+# NEVER commit secrets, passwords, or tokens.
+# =============================================================================
+
+# --- Build artifacts (all languages / platforms) -----------------------------
+build/
+build-*/
+out/
+out-*/
+dist/
+bin/
+obj/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.app
+*.xcodeproj
+*.xworkspace
+CMakeCache.txt
+CMakeFiles/
+Makefile
+cmake-build-*/
+*.cmake
+install_manifest.txt
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+.python-version
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.venv/
+venv/
+.env
+*.egg-info/
+.eggs/
+
+# wxWidgets / BEE2
+*.wxg
+*.dbm
+
+# --- IDE / editor files ------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.log
+*.log.*
+
+# --- Documentation / build outputs -------------------------------------------
+doc/build/
+site/
+_docs/
+
+# --- Secrets / tokens (NEVER commit these) -----------------------------------
+*.env
+.env.*
+secrets/
+*.key
+*.pem
+id_rsa
+id_rsa.pub
+credentials
+tokens
+
+# --- Misc --------------------------------------------------------------------
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+
+# End
