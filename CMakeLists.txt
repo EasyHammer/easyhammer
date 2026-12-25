@@ -141,6 +141,11 @@ set(SOURCEPP_CRYPTO_SOURCES
   ${kvpp_SOURCE_DIR}/src/sourcepp/crypto/CRC32.cpp
 )
 
+# miniz.c (needed by VPK.cpp on Linux)
+set(MINIZ_SOURCES
+  ${miniz_SOURCE_DIR}/miniz.c
+)
+
 # sourcepp_compression (needed by vtfpp) - Linux only
 if(NOT WIN32)
 set(SOURCEPP_COMPRESSION_SOURCES
@@ -150,27 +155,20 @@ else(NOT WIN32)
 set(SOURCEPP_COMPRESSION_SOURCES "")
 endif(NOT WIN32)
 
-# vtfpp source files (texture decoding) - Linux only
-if(NOT WIN32)
-  file(GLOB VTFPP_ALL_SRCS "${kvpp_SOURCE_DIR}/src/vtfpp/*.cpp")
-  # Exclude ImageConversion.cpp which needs newer stb APNG support
-  set(VTFPP_SOURCES "")
-  foreach(src IN LISTS VTFPP_ALL_SRCS)
-    if(NOT src MATCHES "ImageConversion")
-      list(APPEND VTFPP_SOURCES "${src}")
-    endif()
-  endforeach()
-else(NOT WIN32)
-  set(VTFPP_SOURCES "")
-endif(NOT WIN32)
+# vtFpp source files (texture decoding) - Linux and Windows
+# Exclude ImageConversion.cpp which needs newer stb APNG support
+set(VTFPP_ALL_SRCS "")
+file(GLOB VTFPP_ALL_SRCS "${kvpp_SOURCE_DIR}/src/vtfpp/*.cpp")
+set(VTFPP_SOURCES "")
+foreach(src IN LISTS VTFPP_ALL_SRCS)
+  if(NOT src MATCHES "ImageConversion")
+    list(APPEND VTFPP_SOURCES "${src}")
+  endif()
+endforeach()
 
-# mdlpp source files (model loading)
-set(MDLPP_SOURCES
-  ${kvpp_SOURCE_DIR}/src/mdlpp/mdlpp.cpp
-  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/MDL.cpp
-  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VTX.cpp
-  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VVD.cpp
-)
+message(STATUS "kvpp_SOURCE_DIR=${kvpp_SOURCE_DIR}")
+message(STATUS "VTFPP_ALL_SRCS=${VTFPP_ALL_SRCS}")
+message(STATUS "VTFPP_SOURCES=${VTFPP_SOURCES}")
 
 # vtkpp/vpkpp source files (VPK mounting for textures) - Linux only
 # Windows cross-compile uses manual VPK parser (VPKMount.cpp) instead
