@@ -51,6 +51,15 @@ FetchContent_Declare(
 )
 FetchContent_Populate(kvpp)
 
+# sourcepp / kvpp dependency: BufferStream (BufferStream.h)
+FetchContent_Declare(
+  bufferstream
+  GIT_REPOSITORY https://github.com/craftablescience/BufferStream.git
+  GIT_TAG        dd1b4da701430bf7540f247482b05cb4df93ddae
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(bufferstream)
+
 # Source files
 set(IMGUI_CORE_SOURCES
   ${imgui_SOURCE_DIR}/imgui.cpp
@@ -63,6 +72,21 @@ set(IMGUI_BACKEND_SOURCES
   ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
 )
 
+# sourcepp core implementation files needed by toolpp (fgdpp)
+set(SOURCEPP_CORE_SOURCES
+  ${kvpp_SOURCE_DIR}/src/sourcepp/FS.cpp
+  ${kvpp_SOURCE_DIR}/src/sourcepp/String.cpp
+  ${kvpp_SOURCE_DIR}/src/sourcepp/parser/Text.cpp
+  ${kvpp_SOURCE_DIR}/src/sourcepp/parser/Binary.cpp
+)
+
+# sourcepp toolpp (fgdpp - FGD parsing)
+set(TOOLPP_SOURCES
+  ${SOURCEPP_CORE_SOURCES}
+  ${kvpp_SOURCE_DIR}/src/toolpp/FGD.cpp
+  ${kvpp_SOURCE_DIR}/src/toolpp/CmdSeq.cpp
+)
+
 # ---------------- EasyHammer sources ----------------
 file(GLOB_RECURSE EH_SOURCES "src/*.cpp")
 
@@ -70,6 +94,7 @@ add_executable(EasyHammer
   ${EH_SOURCES}
   ${IMGUI_CORE_SOURCES}
   ${IMGUI_BACKEND_SOURCES}
+  ${TOOLPP_SOURCES}
 )
 
 target_include_directories(EasyHammer PRIVATE
@@ -78,6 +103,14 @@ target_include_directories(EasyHammer PRIVATE
   ${imgui_SOURCE_DIR}/backends
   ${glm_SOURCE_DIR}
   ${kvpp_SOURCE_DIR}
+  ${kvpp_SOURCE_DIR}/include
+  ${kvpp_SOURCE_DIR}/include/sourcepp
+  ${kvpp_SOURCE_DIR}/include/sourcepp/parser
+  ${kvpp_SOURCE_DIR}/include/kvpp
+  ${kvpp_SOURCE_DIR}/include/toolpp
+  ${kvpp_SOURCE_DIR}/ext/half/include
+  ${bufferstream_SOURCE_DIR}
+  ${bufferstream_SOURCE_DIR}/include
 )
 
 target_link_libraries(EasyHammer PRIVATE
@@ -86,6 +119,10 @@ target_link_libraries(EasyHammer PRIVATE
 )
 
 target_compile_features(EasyHammer PRIVATE cxx_std_20)
+
+# sourcepp headers (toolpp/FGD.h) use std::filesystem without including it;
+# force-include <filesystem> so the fetched headers compile standalone.
+target_compile_options(EasyHammer PRIVATE -include filesystem)
 
 if(WIN32)
   target_link_libraries(EasyHammer PRIVATE
