@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <vector>
+#include <map>
 #include <string>
 #include <filesystem>
 #include <glm/glm.hpp>
@@ -136,6 +137,11 @@ private:
     std::vector<VPKTexture> textureList_;      // textures from VPK
     std::string selectedTexture_;              // currently selected texture
     std::string selectedEntityClass_;          // currently selected entity class
+    uint32_t selectedEntityId_ = 0;            // currently selected placed entity (for properties)
+    bool entitySmartEdit_ = true;              // SmartEdit (Beginner) vs Raw KeyValues (Advanced)
+
+    // Per-entity raw keyvalue storage (key -> value)
+    std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> entityKeyValues_;
 
     // --- Placed entities (Milestone 4) ---
     struct PlacedEntity {

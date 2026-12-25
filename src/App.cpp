@@ -438,8 +438,26 @@ void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
     ent.origin = origin;
     ent.targetname = className + "_" + std::to_string(ent.id);
     entities_.push_back(std::move(ent));
+    uint32_t newId = entities_.back().id;
     selection_.Clear();
-    selection_.Select(entities_.back().id);
+    selection_.Select(newId);
+    selectedEntityId_ = newId;
+
+    // Initialize keyvalues from FGD defaults (SmartEdit-friendly)
+    if (const FGDEntity* fgdEnt = FindEntity(fgdDoc_, className)) {
+        auto& kvs = entityKeyValues_[newId];
+        kvs.emplace_back("classname", className);
+        kvs.emplace_back("targetname", ent.targetname);
+        kvs.emplace_back("origin",
+            std::to_string((int)origin.x) + " " + std::to_string((int)origin.y) + " " +
+            std::to_string((int)origin.z));
+        for (const auto& f : fgdEnt->fields) {
+            if (!f.defaultValue.empty()) {
+                kvs.emplace_back(f.name, f.defaultValue);
+            }
+        }
+    }
+
     fprintf(stderr, "Placed entity: %s at (%.1f, %.1f, %.1f)\n",
             className.c_str(), origin.x, origin.y, origin.z);
 }
@@ -854,6 +872,89 @@ void App::RenderRightSidebar() {
         ImGui::Text("Entity: %s", selectedEntityClass_.c_str());
         if (ImGui::Button("Place Entity at Origin")) {
             PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
+        }
+    }
+
+    // --- Entity properties (SmartEdit vs Raw KeyValues) ---
+    if (selectedEntityId_ != 0) {
+        ImGui::Separator();
+        ImGui::Text("Properties: entity #%u", selectedEntityId_);
+        // Find the placed entity
+        PlacedEntity* selEnt = nullptr;
+        for (auto& e : entities_) {
+            if (e.id == selectedEntityId_) { selEnt = &e; break; }
+        }
+        if (selEnt) {
+            ImGui::Text("Class: %s", selEnt->className.c_str());
+            ImGui::SameLine();
+            const char* mode = entitySmartEdit_ ? "SmartEdit" : "Raw KeyValues";
+            if (ImGui::Button(mode)) {
+                entitySmartEdit_ = !entitySmartEdit_;
+            }
+
+            auto& kvs = entityKeyValues_[selectedEntityId_];
+
+            if (entitySmartEdit_ && fgdLoaded_) {
+                // SmartEdit: show FGD fields with display names & defaults
+                if (const FGDEntity* fgdEnt = FindEntity(fgdDoc_, selEnt->className)) {
+                    ImGui::TextWrapped("SmartEdit fields:");
+                    for (const auto& f : fgdEnt->fields) {
+                        if (f.readonly) continue;
+                        // find current value
+                        std::string cur;
+                        for (auto& kv : kvs) {
+                            if (kv.first == f.name) { cur = kv.second; break; }
+                        }
+                        char buf[256] = "";
+                        if (!cur.empty()) strncpy(buf, cur.c_str(), sizeof(buf) - 1);
+                        std::string label = f.displayName.empty() ? f.name : f.displayName;
+                        label += "##prop_" + f.name;
+                        if (ImGui::InputText(label.c_str(), buf, sizeof(buf))) {
+                            // update or add
+                            bool found = false;
+                            for (auto& kv : kvs) {
+                                if (kv.first == f.name) { kv.second = buf; found = true; break; }
+                            }
+                            if (!found) kvs.emplace_back(f.name, buf);
+                        }
+                        if (!f.description.empty()) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.f), "(%s)", f.description.c_str());
+                        }
+                    }
+                }
+            } else {
+                // Raw KeyValues: add/edit/remove pairs
+                ImGui::TextWrapped("Raw KeyValues:");
+                static char newKey[64] = "", newVal[256] = "";
+                ImGui::InputText("Key##newkv", newKey, IM_ARRAYSIZE(newKey));
+                ImGui::SameLine();
+                ImGui::InputText("Value##newkv", newVal, IM_ARRAYSIZE(newVal));
+                if (ImGui::Button("Add") && newKey[0] != '\0') {
+                    kvs.emplace_back(newKey, newVal);
+                    newKey[0] = '\0';
+                    newVal[0] = '\0';
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Clear")) { kvs.clear(); }
+
+                for (size_t i = 0; i < kvs.size(); ) {
+                    auto& kv = kvs[i];
+                    ImGui::PushID((int)i);
+                    char kb[256] = "", vb[512] = "";
+                    strncpy(kb, kv.first.c_str(), sizeof(kb) - 1);
+                    strncpy(vb, kv.second.c_str(), sizeof(vb) - 1);
+                    ImGui::InputText("##k", kb, IM_ARRAYSIZE(kb));
+                    ImGui::SameLine();
+                    ImGui::InputText("##v", vb, IM_ARRAYSIZE(vb));
+                    kv.first = kb;
+                    kv.second = vb;
+                    ImGui::SameLine();
+                    if (ImGui::Button("X")) { kvs.erase(kvs.begin() + i); continue; }
+                    ImGui::PopID();
+                    ++i;
+                }
+            }
         }
     }
 
