@@ -1,6 +1,10 @@
 #pragma once
 
 #include "EasyHammer/Viewport.h"
+#include "EasyHammer/Brush.h"
+#include "EasyHammer/UndoStack.h"
+#include "EasyHammer/Selection.h"
+#include "EasyHammer/VMF.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -9,9 +13,25 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <filesystem>
+#include <glm/glm.hpp>
+
+// Active editing tool
+enum class ToolType { Selection, Block, Clip, Vertex };
+
+// In-progress block creation state (2D drag in an orthographic viewport)
+struct BlockToolState {
+    bool active = false;
+    Viewport::Type viewType = Viewport::Type::TopXY;
+    glm::vec3 dragStart = glm::vec3(0.f);
+    glm::vec3 dragEnd = glm::vec3(0.f);
+    glm::vec3 minZ = glm::vec3(0.f, 0.f, -64.f);
+    glm::vec3 maxZ = glm::vec3(0.f, 0.f, 64.f);
+};
 
 // Top-level EasyHammer application.
-// Owns the SDL window, OpenGL context, ImGui context, and the four viewports.
+// Owns the SDL window, OpenGL context, ImGui context, world brushes,
+// undo/redo stack, selection, and the four viewports.
 class App {
 public:
     App();
@@ -24,9 +44,26 @@ public:
     EditorMode editorMode() const { return editorMode_; }
     void setEditorMode(EditorMode m);
 
-    // File / VMF stubs (filled in Milestone 2)
-    bool LoadVMF(const std::string& path);
-    bool SaveVMF(const std::string& path);
+    // VMF read/write (lossless, kvpp-compatible KeyValues)
+    bool LoadVMF(const std::filesystem::path& path);
+    bool SaveVMF(const std::filesystem::path& path);
+
+    // World brushes
+    std::vector<Brush>& brushes() { return brushes_; }
+    const std::vector<Brush>& brushes() const { return brushes_; }
+
+    // Undo / Redo
+    UndoStack& undoStack() { return undoStack_; }
+
+    // Selection
+    Selection& selection() { return selection_; }
+
+    // Active tool
+    ToolType activeTool() const { return activeTool_; }
+    void setActiveTool(ToolType t);
+
+    // Block tool state
+    BlockToolState& blockTool() { return blockTool_; }
 
 private:
     void ProcessInput();
@@ -37,11 +74,25 @@ private:
     void RenderStatusBar();
     void RenderViewports();
 
+    // World geometry rendering
+    void RenderBrushInViewport(Brush& brush, Viewport& vp);
+
+    // File dialogs
+    void ShowOpenDialog();
+    void ShowSaveDialog();
+
+    // Block tool: create a brush from the current drag rectangle
+    void CommitBlockBrush();
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
 
     bool running_ = true;
     EditorMode editorMode_ = EditorMode::Beginner;
+
+    std::vector<Brush> brushes_;
+    UndoStack undoStack_{256};
+    Selection selection_;
 
     // Four viewports: TL=3D, TR=Top, BL=Front, BR=Side
     std::unique_ptr<Viewport> vp3D_;
@@ -49,10 +100,16 @@ private:
     std::unique_ptr<Viewport> vpFront_;
     std::unique_ptr<Viewport> vpSide_;
 
+    ToolType activeTool_ = ToolType::Selection;
+    BlockToolState blockTool_;
+
+    uint32_t nextBrushId_ = 1;
+
     // UI state
     bool showWireframe_ = false;
     bool showGrid_ = true;
     bool showAxes_ = true;
     bool openFileDialog_ = false;
-    char openPath_[512] = "";
+    bool saveFileDialog_ = false;
+    char filePath_[512] = "";
 };

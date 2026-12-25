@@ -1,0 +1,21 @@
+#include "test_planes.cpp"
+#include "test_vmf.cpp"
+
+int main() {
+    int failed = 0;
+
+    printf("=== Plane Math Tests ===\n");
+    if (!test_plane_from_points()) { printf("FAIL: plane_from_points\n"); failed++; }
+    if (!test_plane_evaluate()) { printf("FAIL: plane_evaluate\n"); failed++; }
+    if (!test_plane_flip()) { printf("FAIL: plane_flip\n"); failed++; }
+    if (!test_aabb_intersects_plane()) { printf("FAIL: aabb_intersects_plane\n"); failed++; }
+    if (!test_brush_contains()) { printf("FAIL: brush_contains\n"); failed++; }
+
+    printf("\n=== VMF Round-Trip Tests ===\n");
+    if (!test_vmf_roundtrip()) { printf("FAIL: vmf_roundtrip\n"); failed++; }
+    if (!test_keyvalues_parse()) { printf("FAIL: keyvalues_parse\n"); failed++; }
+    if (!test_keyvalues_write()) { printf("FAIL: keyvalues_write\n"); failed++; }
+
+    printf("\n=== Results: %d failed ===\n", failed);
+    return failed ? 1 : 0;
+}

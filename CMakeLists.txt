@@ -42,6 +42,15 @@ FetchContent_Declare(
 )
 FetchContent_Populate(imgui)
 
+# sourcepp kvpp (KeyValues / VMF read/write)
+FetchContent_Declare(
+  kvpp
+  GIT_REPOSITORY https://github.com/craftablescience/sourcepp.git
+  GIT_TAG        main
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(kvpp)
+
 # Source files
 set(IMGUI_CORE_SOURCES
   ${imgui_SOURCE_DIR}/imgui.cpp
@@ -68,6 +77,7 @@ target_include_directories(EasyHammer PRIVATE
   ${imgui_SOURCE_DIR}
   ${imgui_SOURCE_DIR}/backends
   ${glm_SOURCE_DIR}
+  ${kvpp_SOURCE_DIR}
 )
 
 target_link_libraries(EasyHammer PRIVATE

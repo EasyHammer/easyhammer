@@ -32,6 +32,7 @@ extern "C" {
 #define GL_ELEMENT_ARRAY_BUFFER   0x8893
 #define GL_STATIC_DRAW            0x88E4
 #define GL_TRIANGLES              0x0004
+#define GL_LINE_LOOP              0x0002
 #define GL_UNSIGNED_SHORT         0x1403
 #define GL_FALSE                  0
 #define GL_TRUE                   1
