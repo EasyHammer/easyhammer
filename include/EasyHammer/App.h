@@ -36,6 +36,16 @@ struct BlockToolState {
     glm::vec3 maxZ = glm::vec3(0.f, 0.f, 64.f);
 };
 
+// Clip tool state (drag line in 2D view defines a clip plane)
+// The line, extended into 3D, becomes a plane that splits the selected brush.
+struct ClipToolState {
+    bool active = false;
+    Viewport::Type viewType = Viewport::Type::TopXY;
+    glm::vec3 dragStart = glm::vec3(0.f);  // 3D point at drag start
+    glm::vec3 dragEnd = glm::vec3(0.f);    // 3D point at drag end
+    bool keepFront = true;                 // keep front side of clip plane
+};
+
 // Top-level EasyHammer application.
 // Owns the SDL window, OpenGL context, ImGui context, world brushes,
 // undo/redo stack, selection, and the four viewports.
@@ -118,10 +128,21 @@ private:
                                    float& outT) const;
     static glm::vec3 GizmoAxisDir(GizmoAxis axis);
 
+    // Clip tool (Milestone 2)
+    glm::vec3 UnprojectToViewportPlane(const glm::vec2& screen, const Viewport& vp);
+    Plane MakeClipPlane(const glm::vec3& p1, const glm::vec3& p2,
+                        Viewport::Type viewType, bool keepFront);
+    Brush ClipBrushByPlane(const Brush& brush, const Plane& clip, bool keepFront);
+
     // Entity link drag-to-connect (Beginner mode)
     bool UpdateEntityLinkInteraction();
     void RenderEntityLinkDrag(Viewport& vp);
     uint32_t FindEntityUnderMouse(const glm::vec2& mouse, float threshold);
+
+    // Clip tool (Milestone 2)
+    bool UpdateClipToolInteraction();
+    void RenderClipLine(Viewport& vp);
+    void ApplyClip();
 
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
@@ -156,6 +177,7 @@ private:
 
     ToolType activeTool_ = ToolType::Selection;
     BlockToolState blockTool_;
+    ClipToolState clipTool_;
 
     // --- Portal 2 assets (Milestone 3) ---
     std::filesystem::path portal2Dir_;         // auto-detected or manually set

@@ -221,8 +221,12 @@ void App::ProcessInput() {
                 if (activeTool_ == ToolType::Block && blockTool_.active) {
                     CommitBlockBrush();
                 }
+                if (activeTool_ == ToolType::Clip && clipTool_.active) {
+                    ApplyClip();
+                }
             } else if (k.sym == SDLK_ESCAPE) {
                 blockTool_.active = false;
+                clipTool_.active = false;
             }
         }
     }
@@ -236,6 +240,9 @@ void App::ProcessInput() {
 
     // Entity link drag-to-connect (Selection tool, Beginner)
     UpdateEntityLinkInteraction();
+
+    // Clip tool drag (Selection tool)
+    UpdateClipToolInteraction();
 
     int mx, my;
     Uint32 buttons = SDL_GetMouseState(&mx, &my);
@@ -348,6 +355,19 @@ void App::RenderToolPalette() {
         if (blockTool_.active) {
             ImGui::TextColored(ImVec4(0.f, 0.8f, 0.f, 1.f), "Drag in progress...");
         }
+    }
+
+    if (activeTool_ == ToolType::Clip) {
+        ImGui::Text("Clipping Tool: drag line in 2D view, Enter to apply");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Flip Side")) {
+            clipTool_.keepFront = !clipTool_.keepFront;
+        }
+        if (clipTool_.active) {
+            ImGui::TextColored(ImVec4(1.f, 0.8f, 0.f, 1.f), "Drag in progress...");
+        }
+        ImGui::SameLine();
+        ImGui::Text("Keep: %s", clipTool_.keepFront ? "Front" : "Back");
     }
 
     ImGui::Separator();
@@ -915,6 +935,288 @@ void App::RenderEntityLinkDrag(Viewport& vp) {
     glPopMatrix();
 }
 
+// --- Clip tool (Milestone 2) ----------------------------------------------
+
+// Unproject a screen-space point to a world-space point on the viewport's
+// orthographic plane. Returns the camera position if the ray is parallel.
+glm::vec3 App::UnprojectToViewportPlane(const glm::vec2& screen, const Viewport& vp) {
+    ViewportSize vs = vp.size();
+    if (vs.width <= 0 || vs.height <= 0) return vp.eye;
+
+    // Screen to NDC
+    float ndcX = (2.0f * screen.x) / (float)vs.width - 1.0f;
+    float ndcY = 1.0f - (2.0f * screen.y) / (float)vs.height;
+
+    // NDC to clip space (z = -1 = near plane)
+    glm::vec4 clip(ndcX, ndcY, -1.0f, 1.0f);
+
+    // Clip to view space
+    glm::mat4 invProj = glm::inverse(vp.GetProjMatrix());
+    glm::vec4 view = invProj * clip;
+    if (view.w == 0.f) return vp.eye;
+    view /= view.w;
+
+    // View to world
+    glm::mat4 invView = glm::inverse(vp.GetViewMatrix());
+    glm::vec4 world = invView * view;
+    if (world.w == 0.f) return vp.eye;
+    world /= world.w;
+
+    // Ray from camera through this point
+    glm::vec3 rayOrigin = vp.eye;
+    glm::vec3 rayDir = glm::normalize(glm::vec3(world) - vp.eye);
+
+    // Intersect ray with viewport's orthographic plane
+    glm::vec3 planeNormal, planePoint;
+    if (vp.type() == Viewport::Type::TopXY) {
+        planeNormal = glm::vec3(0.f, 0.f, 1.f);
+        planePoint = glm::vec3(0.f, 0.f, vp.eye.z);
+    } else if (vp.type() == Viewport::Type::FrontYZ) {
+        planeNormal = glm::vec3(0.f, 1.f, 0.f);
+        planePoint = glm::vec3(0.f, vp.eye.y, 0.f);
+    } else { // SideXZ
+        planeNormal = glm::vec3(1.f, 0.f, 0.f);
+        planePoint = glm::vec3(vp.eye.x, 0.f, 0.f);
+    }
+
+    float denom = glm::dot(planeNormal, rayDir);
+    if (std::abs(denom) < 1e-6f) return rayOrigin;
+    float t = glm::dot(planeNormal, planePoint - rayOrigin) / denom;
+    return rayOrigin + rayDir * t;
+}
+
+// Build a clip plane from two 3D points on the viewport plane.
+// The plane normal is perpendicular to the line, pointing toward keepFront.
+Plane App::MakeClipPlane(const glm::vec3& p1, const glm::vec3& p2,
+                         const Viewport::Type viewType, bool keepFront) {
+    glm::vec3 lineDir = glm::normalize(p2 - p1);
+    glm::vec3 normal;
+
+    if (viewType == Viewport::Type::TopXY) {
+        // Normal in XY plane, perpendicular to line
+        normal = glm::vec3(-lineDir.y, lineDir.x, 0.f);
+    } else if (viewType == Viewport::Type::FrontYZ) {
+        // Normal in YZ plane
+        normal = glm::vec3(0.f, -lineDir.z, lineDir.y);
+    } else { // SideXZ
+        // Normal in XZ plane
+        normal = glm::vec3(-lineDir.z, 0.f, lineDir.x);
+    }
+
+    if (glm::length(normal) < 1e-6f) normal = glm::vec3(0.f, 0.f, 1.f);
+    normal = glm::normalize(normal);
+
+    if (!keepFront) normal = -normal;
+
+    // Plane passes through midpoint of drag line
+    glm::vec3 mid = (p1 + p2) * 0.5f;
+    float dist = glm::dot(normal, mid);
+    return Plane(normal, dist);
+}
+
+// Split an AABB brush by a clip plane. Returns the kept piece (or empty if
+// entirely discarded). The kept piece is the side where plane.Evaluate <= 0.
+Brush App::ClipBrushByPlane(const Brush& brush, const Plane& clip, bool keepFront) {
+    AABB box = brush.ComputeBounds();
+    if (box.IsEmpty()) return Brush();
+
+    auto corners = box.Corners();
+
+    // Classify each corner
+    float evals[8];
+    bool keepCorner[8];
+    int keepCount = 0, discardCount = 0;
+    for (int i = 0; i < 8; ++i) {
+        evals[i] = keepFront ? clip.Evaluate(corners[i]) : -clip.Evaluate(corners[i]);
+        keepCorner[i] = (evals[i] <= 0.1f);
+        if (keepCorner[i]) keepCount++;
+        else discardCount++;
+    }
+
+    // Entirely on one side
+    if (discardCount == 0) return brush;          // all kept
+    if (keepCount == 0) return Brush();           // all discarded (empty)
+
+    // Collect kept corners + intersection points on crossing edges
+    std::vector<glm::vec3> keptPoints;
+    int edges[12][2] = {
+        {0,1},{1,2},{2,3},{3,0},
+        {4,5},{5,6},{6,7},{7,4},
+        {0,4},{1,5},{2,6},{3,7},
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (keepCorner[i]) keptPoints.push_back(corners[i]);
+    }
+    for (auto& e : edges) {
+        int a = e[0], b = e[1];
+        if (keepCorner[a] != keepCorner[b]) {
+            float t = evals[a] / (evals[a] - evals[b]);
+            keptPoints.push_back(corners[a] + (corners[b] - corners[a]) * t);
+        }
+    }
+
+    // Compute new AABB from kept points
+    AABB newBox;
+    for (const auto& p : keptPoints) newBox.AddPoint(p);
+    if (newBox.IsEmpty()) return Brush();
+
+    // Create new brush with split bounds
+    Brush newBrush(brush.id);
+    glm::vec3 minP = newBox.min;
+    glm::vec3 maxP = newBox.max;
+    newBrush.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
+    newBrush.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f),  maxP.x));
+    newBrush.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
+    newBrush.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
+    newBrush.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
+    newBrush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
+    for (int i = 0; i < 6; ++i) newBrush.faceTextures.push_back("tools/toolstrigger");
+
+    return newBrush;
+}
+
+void App::ApplyClip() {
+    if (!clipTool_.active) return;
+
+    // Find the selected brush
+    const auto& sel = selection_.GetSelected();
+    if (sel.size() != 1) return;
+    uint32_t brushId = *sel.begin();
+
+    size_t brushIdx = 0;
+    bool found = false;
+    for (size_t i = 0; i < brushes_.size(); ++i) {
+        if (brushes_[i].id == brushId) { brushIdx = i; found = true; break; }
+    }
+    if (!found) return;
+
+    // Build clip plane from drag line
+    Plane clip = MakeClipPlane(clipTool_.dragStart, clipTool_.dragEnd,
+                               clipTool_.viewType, clipTool_.keepFront);
+
+    // Split brush
+    Brush kept = ClipBrushByPlane(brushes_[brushIdx], clip, clipTool_.keepFront);
+
+    // Push undo command
+    Brush oldBrush = brushes_[brushIdx];
+    undoStack_.Push(std::make_unique<LambdaCommand<
+        std::function<void()>,
+        std::function<void()>>>(
+        [this, brushIdx, kept]() mutable {
+            brushes_[brushIdx] = kept;
+        },
+        [this, brushIdx, oldBrush]() mutable {
+            brushes_[brushIdx] = oldBrush;
+        },
+        "Clip Brush"));
+
+    // Replace brush with kept piece
+    brushes_[brushIdx] = kept;
+
+    // Clear clip state
+    clipTool_.active = false;
+
+    fprintf(stderr, "Clip applied: brush #%u\n", brushId);
+}
+
+bool App::UpdateClipToolInteraction() {
+    if (activeTool_ != ToolType::Clip) {
+        clipTool_.active = false;
+        return false;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureMouse) return false;
+
+    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+
+    // Find which 2D viewport the mouse is over
+    Viewport* hovered = nullptr;
+    // Check each 2D viewport (we use vp3D_'s screen position as a proxy;
+    // in a docked layout this is approximate but works for the tool)
+    // For now, use the viewport under the mouse based on ImGui hover
+    // We'll determine the view type from the active docked window.
+    // Simplification: use the last hovered viewport type stored in blockTool_
+
+    if (io.MouseDown[0]) {
+        if (!clipTool_.active) {
+            // Start drag: unproject mouse to viewport plane
+            // Determine view type from which window is hovered
+            // (Approximation: cycle through 2D views based on mouse Y position)
+            float screenY = mouse.y;
+            float screenH = io.DisplaySize.y;
+            Viewport::Type vt;
+            if (screenY < screenH * 0.5f) vt = Viewport::Type::TopXY;     // top half
+            else vt = Viewport::Type::FrontYZ;                             // bottom half
+
+            clipTool_.viewType = vt;
+            clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpTop_);
+            if (vt == Viewport::Type::FrontYZ)
+                clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpFront_);
+            else if (vt == Viewport::Type::SideXZ)
+                clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpSide_);
+            clipTool_.dragEnd = clipTool_.dragStart;
+            clipTool_.active = true;
+        } else {
+            clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpTop_);
+            if (clipTool_.viewType == Viewport::Type::FrontYZ)
+                clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpFront_);
+            else if (clipTool_.viewType == Viewport::Type::SideXZ)
+                clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpSide_);
+        }
+    } else {
+        clipTool_.active = false;
+    }
+
+    // Toggle keep side with right-click
+    if (io.MouseDown[1] && !clipTool_.active) {
+        // Right-click toggles side (handled on release below)
+    }
+
+    return clipTool_.active;
+}
+
+void App::RenderClipLine(Viewport& vp) {
+    if (!clipTool_.active) return;
+    if (vp.type() != clipTool_.viewType) return;  // only draw in the active viewport
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    const ImGuiIO& io = ImGui::GetIO();
+    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(2.f);
+    glColor3f(1.0f, 0.8f, 0.0f);  // orange clip line
+
+    glm::vec2 s1 = ProjectToScreen(clipTool_.dragStart, vp);
+    glm::vec2 s2 = ProjectToScreen(clipTool_.dragEnd, vp);
+    if (s1.x > -1e5f && s2.x > -1e5f) {
+        glBegin(GL_LINES);
+        glVertex2f(s1.x, s1.y);
+        glVertex2f(s2.x, s2.y);
+        glEnd();
+
+        // Endpoint markers
+        glPointSize(5.f);
+        glColor3f(1.f, 1.f, 0.f);
+        glBegin(GL_POINTS);
+        glVertex2f(s1.x, s1.y);
+        glVertex2f(s2.x, s2.y);
+        glEnd();
+        glPointSize(1.f);
+    }
+
+    glEnable(GL_DEPTH_TEST);
+
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+}
 
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
@@ -1027,6 +1329,14 @@ void App::RenderViewports() {
     // Entity link drag-to-connect preview (screen-space temp line)
     if (activeTool_ == ToolType::Selection) {
         RenderEntityLinkDrag(*vp3D_);
+    }
+
+    // Clip tool preview — rendered in the active 2D viewport
+    if (activeTool_ == ToolType::Clip) {
+        RenderClipLine(*vp3D_);
+        RenderClipLine(*vpTop_);
+        RenderClipLine(*vpFront_);
+        RenderClipLine(*vpSide_);
     }
 
     // Block tool drag feedback

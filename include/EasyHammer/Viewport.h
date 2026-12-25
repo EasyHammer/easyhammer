@@ -40,6 +40,7 @@ public:
     DrawMode drawMode() const { return drawMode_; }
     void setDrawMode(DrawMode m) { drawMode_ = m; }
     GLuint fboTexture() const { return fboTex_; }
+    ViewportSize size() const { return lastSize_; }
 
     // Camera state
     glm::vec3 eye = glm::vec3(0.f, 0.f, 0.f);
