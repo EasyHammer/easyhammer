@@ -1,0 +1,19 @@
+// EasyHammer converter test fixture: a minimal Portal 2 testing chamber start
+{
+  "classname" "worldspawn"
+  "id" "1"
+  "origin" "0 0 0"
+  {
+    // small room: floor
+    (0 0 0) (256 0 0) (256 256 0) tools/toolsskybox 1 0 0 0 0 1 0 0 0 1
+    // small room: back wall
+    (0 0 0) (0 256 0) (0 256 256) tools/toolsskybox 0 1 0 0 0 0 0 1 0 1
+    // small room: left wall
+    (0 0 0) (0 0 256) (256 0 256) tools/toolsskybox 0 0 1 0 1 0 0 0 0 1
+  }
+}
+{
+  "classname" "info_player_start"
+  "id" "2"
+  "origin" "128 128 128"
+}

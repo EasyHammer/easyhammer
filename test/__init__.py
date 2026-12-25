@@ -1,0 +1,1 @@
+# EasyHammer converter tests

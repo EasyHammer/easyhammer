@@ -9,7 +9,7 @@
 - [x] Created PLAN.md (feature tracking)
 - [ ] Explore each codebase (structure, language, build system)
 - [ ] Design unified program architecture
-- [ ] Native .map <-> .vmf converter
+- [x] Native .map <-> .vmf converter (native_map_vmf.py: pure Python, bidirectional, round-trip verified, tests in test/)
 - [ ] Portal 2 map export + P2 testing chamber building (TrenchBroom + rathammer mods)
 - [ ] BEE2.4 integration: view models, add to map, create elements
 - [ ] Intuitive UI / easy to learn
@@ -34,6 +34,12 @@ Modify this AGENTS.md with more info you get along the way, create a PLAN.md too
 - BEE2.4 (read only, do not commit): /mnt/Storage1/EasyHammer/BEE2.4
 - TrenchBroom (read only, do not commit): /mnt/Storage1/EasyHammer/TrenchBroom
 - rathammer (read only, do not commit): /mnt/Storage1/EasyHammer/rathammer
+
+## Converter (done)
+- `native_map_vmf.py` — pure-Python bidirectional .map <-> .vmf converter
+- `test/test_converter.py` + `test/fixtures/` — round-trip tests
+- `CONVERTER.md` — usage documentation
+- Usage: `python3 native_map_vmf.py convert input.map output.vmf`
 
 ## Auth
 - gh CLI logged in as justmat3j (token scopes: gist, read:org, repo, workflow)

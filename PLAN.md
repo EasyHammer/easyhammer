@@ -22,11 +22,10 @@ One unified, intuitive, easy-to-learn map editor with:
 - [x] Clone easyhammer repo
 - [x] Clone BEE2.4, TrenchBroom, rathammer into project folder
 - [x] Create .gitignore (build artifacts + secrets)
-- [ ] Create PLAN.md (this file)
-- [ ] Update AGENTS.md with progress info
-- [ ] Explore each codebase (structure, language, build system)
-- [ ] Design unified program architecture
-- [ ] Native .map <-> .vmf converter
+- [x] Create PLAN.md (this file)
+- [x] Update AGENTS.md with progress info
+- [x] Explore each codebase (structure, language, build system)
+- [x] Native .map <-> .vmf converter (native_map_vmf.py: pure Python, bidirectional, round-trip verified)
 - [ ] Portal 2 map export support (TrenchBroom + rathammer mods)
 - [ ] Portal 2 testing chamber building workflow
 - [ ] BEE2.4 integration: view models, add to map, create elements

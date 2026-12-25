@@ -1,0 +1,80 @@
+// EasyHammer native .vmf converter
+versioninfo
+{
+  "editorversion" "400"
+  "editorbuild" "4857"
+  "mapversion" "100"
+  "formatversion" "100"
+  "prefab" "0"
+}
+
+visgroups
+{
+  "id" "1"
+  "name" "Default"
+}
+
+visgroupshown
+{
+  "id" "1"
+}
+
+logical_world
+{
+}
+
+viewsettings
+{
+  "zoom" "1"
+  "camera" "0 0 0"
+}
+
+world
+{
+  "id" "1"
+  "classname" "worldspawn"
+  "origin" "0.0 0.0 0.0"
+solid
+{
+  "id" "2"
+  side
+  {
+    "id" "1"
+    "plane" "0.0 0.0 0.0 256.0 0.0 0.0 256.0 256.0 0.0"
+    "material" "tools/toolsskybox"
+    "uaxis" "1.0 0.0 0.0 0.0"
+    "vaxis" "0.0 1.0 0.0 0.0"
+    "rotation" "0.0"
+    "scale" "1.0"
+  }
+  side
+  {
+    "id" "2"
+    "plane" "0.0 0.0 0.0 0.0 256.0 0.0 0.0 256.0 256.0"
+    "material" "tools/toolsskybox"
+    "uaxis" "0.0 1.0 0.0 0.0"
+    "vaxis" "0.0 0.0 0.0 1.0"
+    "rotation" "0.0"
+    "scale" "1.0"
+  }
+  side
+  {
+    "id" "3"
+    "plane" "0.0 0.0 0.0 0.0 0.0 256.0 256.0 0.0 256.0"
+    "material" "tools/toolsskybox"
+    "uaxis" "0.0 0.0 1.0 0.0"
+    "vaxis" "1.0 0.0 0.0 0.0"
+    "rotation" "0.0"
+    "scale" "1.0"
+  }
+}
+}
+
+entity
+{
+  "id" "4"
+  "classname" "info_player_start"
+  "origin" "128.0 128.0 128.0"
+  "targetname" "2"
+}
+
