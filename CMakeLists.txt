@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(EasyHammer LANGUAGES CXX VERSION 1.0.0)
+project(EasyHammer LANGUAGES CXX C VERSION 1.0.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,6 +60,35 @@ FetchContent_Declare(
 )
 FetchContent_Populate(bufferstream)
 
+# vtkpp needs tsl/htrie_map.h (hat-trie)
+FetchContent_Declare(
+  hattrie
+  GIT_REPOSITORY https://github.com/Tessil/hat-trie.git
+  GIT_TAG        f1380d704eccf753db5f9df175789fff8ff353e0
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(hattrie)
+
+# vtkpp needs miniz
+FetchContent_Declare(
+  miniz
+  GIT_REPOSITORY https://github.com/richgel999/miniz.git
+  GIT_TAG        master
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Populate(miniz)
+
+# minizip-ng (needed by vtkpp ZIP.cpp) - Linux only
+if(NOT WIN32)
+  FetchContent_Declare(
+    minizip-ng
+    GIT_REPOSITORY https://github.com/craftablescience/minizip-ng.git
+    GIT_TAG        2235fcc1d77e0f660b3101e2a30f81f82dfdc7f3
+    GIT_SHALLOW    TRUE
+  )
+  FetchContent_MakeAvailable(minizip-ng)
+endif(NOT WIN32)
+
 # Source files
 set(IMGUI_CORE_SOURCES
   ${imgui_SOURCE_DIR}/imgui.cpp
@@ -87,6 +116,25 @@ set(TOOLPP_SOURCES
   ${kvpp_SOURCE_DIR}/src/toolpp/CmdSeq.cpp
 )
 
+# sourcepp crypto files that compile with system libtomcrypt-dev 1.18.2
+# (SHA256.cpp, RSA.cpp, Globals.cpp need newer libtomcrypt API - stubbed in crypto_stub.cpp)
+set(SOURCEPP_CRYPTO_SOURCES
+  ${kvpp_SOURCE_DIR}/src/sourcepp/crypto/Adler32.cpp
+  ${kvpp_SOURCE_DIR}/src/sourcepp/crypto/CRC32.cpp
+)
+
+# vtkpp/vpkpp source files (VPK mounting for textures) - Linux only
+# Windows cross-compile uses manual VPK parser (VPKMount.cpp) instead
+if(NOT WIN32)
+  file(GLOB VPKPP_FORMAT_SRCS "${kvpp_SOURCE_DIR}/src/vpkpp/format/*.cpp")
+  set(VPKPP_SOURCES
+    ${kvpp_SOURCE_DIR}/src/vpkpp/PackFile.cpp
+    ${VPKPP_FORMAT_SRCS}
+  )
+else(NOT WIN32)
+  set(VPKPP_SOURCES "")
+endif(NOT WIN32)
+
 # ---------------- EasyHammer sources ----------------
 file(GLOB_RECURSE EH_SOURCES "src/*.cpp")
 
@@ -95,6 +143,9 @@ add_executable(EasyHammer
   ${IMGUI_CORE_SOURCES}
   ${IMGUI_BACKEND_SOURCES}
   ${TOOLPP_SOURCES}
+  ${SOURCEPP_CRYPTO_SOURCES}
+  ${VPKPP_SOURCES}
+  ${CMAKE_SOURCE_DIR}/src/crypto_stub.cpp
 )
 
 target_include_directories(EasyHammer PRIVATE
@@ -108,21 +159,41 @@ target_include_directories(EasyHammer PRIVATE
   ${kvpp_SOURCE_DIR}/include/sourcepp/parser
   ${kvpp_SOURCE_DIR}/include/kvpp
   ${kvpp_SOURCE_DIR}/include/toolpp
-  ${kvpp_SOURCE_DIR}/ext/half/include
   ${bufferstream_SOURCE_DIR}
   ${bufferstream_SOURCE_DIR}/include
+  ${hattrie_SOURCE_DIR}/include
+  ${miniz_SOURCE_DIR}
+  ${kvpp_SOURCE_DIR}/ext/half/include
 )
+if(NOT WIN32)
+  target_include_directories(EasyHammer PRIVATE
+    ${kvpp_SOURCE_DIR}/include/vpkpp
+    ${kvpp_SOURCE_DIR}/include/vpkpp/format
+    ${minizip-ng_SOURCE_DIR}
+    ${minizip-ng_BINARY_DIR}
+  )
+endif(NOT WIN32)
 
 target_link_libraries(EasyHammer PRIVATE
   SDL2::SDL2
   OpenGL::GL
 )
+if(NOT WIN32)
+  target_link_libraries(EasyHammer PRIVATE
+    tomcrypt
+    tommath
+    z
+    minizip
+  )
+endif(NOT WIN32)
 
 target_compile_features(EasyHammer PRIVATE cxx_std_20)
 
-# sourcepp headers (toolpp/FGD.h) use std::filesystem without including it;
-# force-include <filesystem> so the fetched headers compile standalone.
-target_compile_options(EasyHammer PRIVATE -include filesystem)
+# sourcepp headers use std::filesystem/std::string without including them;
+# force-include a prefix header for C++ sources so the fetched sources compile standalone.
+target_compile_options(EasyHammer PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-include EasyHammer/force_include.h>
+)
 
 if(WIN32)
   target_link_libraries(EasyHammer PRIVATE
