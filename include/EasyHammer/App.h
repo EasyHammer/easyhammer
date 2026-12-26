@@ -172,11 +172,15 @@ private:
     void RemoveEntity(uint32_t id);
     void HandleCompileKey(const SDL_Keysym& key);
 
-    // Transform gizmo (translate) -- Milestone 2
+    // Transform gizmo mode: translate (move) or rotate (spin around an axis)
+    enum class GizmoMode { Translate, Rotate };
+    // Transform gizmo (translate + rotate) -- Milestone 2
     enum class GizmoAxis { None, X, Y, Z };
     bool UpdateGizmoInteraction();
     void MoveBrushTo(uint32_t id, const glm::vec3& center);
     void MoveEntityTo(uint32_t id, const glm::vec3& pos);
+    void RotateBrush(uint32_t id, const glm::vec3& center, GizmoAxis axis, float angleDeg);
+    void RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg);
     void RenderTransformGizmo(Viewport& vp);
     glm::vec2 ProjectToScreen(const glm::vec3& world, const Viewport& vp) const;
     bool ScreenPointToAxisDistance(const glm::vec2& p0, const glm::vec2& p1,
@@ -211,6 +215,7 @@ private:
 
     bool running_ = true;
     EditorMode editorMode_ = EditorMode::Beginner;
+    GizmoMode gizmoMode_ = GizmoMode::Translate;
 
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};
@@ -219,16 +224,17 @@ private:
     // Selected brush id (for gizmo / transform)
     uint32_t selectedBrushId_ = 0;
 
-    // Transform gizmo state (translate)
+    // Transform gizmo state (translate + rotate)
     struct GizmoState {
         GizmoAxis active = GizmoAxis::None;
         bool dragging = false;
         uint32_t targetId = 0;
         bool isBrush = false;
         Viewport::Type view = Viewport::Type::Perspective3D;
-        glm::vec3 origin = glm::vec3(0.f);       // object origin at drag start
+        glm::vec3 origin = glm::vec3(0.f);       // object origin / pivot at drag start
         glm::vec2 dragStartScreen = glm::vec2(0.f);
-        glm::vec3 offset = glm::vec3(0.f);        // accumulated translation
+        glm::vec3 offset = glm::vec3(0.f);        // accumulated translation (Translate mode)
+                                                  // or rotation angles in degrees (Rotate mode)
     };
     GizmoState gizmo_;
 

@@ -1021,6 +1021,17 @@ void App::RenderToolPalette() {
     ImGui::SliderFloat("##thickness", &blockThickness_, 16.f, 512.f, "Block depth %.0f");
 
     ImGui::Separator();
+    ImGui::Text("Gizmo Mode");
+    const char* gizmoNames[] = { "Translate", "Rotate" };
+    int cur = (int)gizmoMode_;
+    if (ImGui::Combo("##gizmo", &cur, gizmoNames, 2)) {
+        gizmoMode_ = (GizmoMode)cur;
+        gizmo_.dragging = false;
+        gizmo_.active = GizmoAxis::None;
+    }
+    ImGui::TextDisabled("Drag an axis ring to rotate");
+
+    ImGui::Separator();
     ImGui::Text("Beginner Palette");
     ImGui::TextDisabled("Click a button, then click in a viewport");
     struct PaletteBtn { const char* label; PlacementKind kind; std::vector<std::string> classes; };
@@ -1584,31 +1595,68 @@ void App::RenderTransformGizmo(Viewport& vp) {
     glDisable(GL_DEPTH_TEST);
     glLineWidth(3.f);
 
-    // Draw axes as screen-space lines
+    // Draw axes as screen-space lines / rotation rings
     glm::vec2 sOrigin = ProjectToScreen(origin, vp);
     if (sOrigin.x < -1e4f || sOrigin.x > 1e4f) {
         glMatrixMode(GL_PROJECTION); glPopMatrix();
         glMatrixMode(GL_MODELVIEW); glPopMatrix();
         return;
     }
-    for (int i = 0; i < 3; ++i) {
-        GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
-        glm::vec3 dir = GizmoAxisDir(axis);
-        glm::vec2 sEnd = ProjectToScreen(origin + dir * axisLen, vp);
-        if (sEnd.x < -1e4f || sEnd.x > 1e4f) continue;
 
-        glm::vec3 color;
-        switch (axis) {
-            case GizmoAxis::X: color = (gizmo_.active == axis) ? glm::vec3(1.f, 0.6f, 0.f) : glm::vec3(1.f, 0.f, 0.f); break;
-            case GizmoAxis::Y: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 1.f, 0.f) : glm::vec3(0.f, 1.f, 0.f); break;
-            case GizmoAxis::Z: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 0.6f, 1.f) : glm::vec3(0.f, 0.f, 1.f); break;
-            default: break;
+    if (gizmoMode_ == GizmoMode::Rotate) {
+        // Draw rotation rings: for each axis, a circle in the plane perpendicular
+        // to that axis, centered on the gizmo origin.
+        const int segments = 32;
+        for (int i = 0; i < 3; ++i) {
+            GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
+            glm::vec3 dir = GizmoAxisDir(axis);
+            // Two screen-space tangent vectors spanning the ring plane
+            glm::vec3 worldUp(0.f, 0.f, 1.f);
+            glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
+            if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
+            glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
+            glm::vec2 sT1 = ProjectToScreen(origin + t1 * axisLen, vp);
+            glm::vec2 sT2 = ProjectToScreen(origin + t2 * axisLen, vp);
+            glm::vec2 r1 = sT1 - sOrigin;
+            glm::vec2 r2 = sT2 - sOrigin;
+
+            glm::vec3 color;
+            switch (axis) {
+                case GizmoAxis::X: color = (gizmo_.active == axis) ? glm::vec3(1.f, 0.6f, 0.f) : glm::vec3(1.f, 0.f, 0.f); break;
+                case GizmoAxis::Y: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 1.f, 0.f) : glm::vec3(0.f, 1.f, 0.f); break;
+                case GizmoAxis::Z: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 0.6f, 1.f) : glm::vec3(0.f, 0.f, 1.f); break;
+                default: color = glm::vec3(0.5f); break;
+            }
+            glColor3f(color.x, color.y, color.z);
+            glBegin(GL_LINE_LOOP);
+            for (int s = 0; s < segments; ++s) {
+                float ang = 2.f * 3.1415926f * (float)s / (float)segments;
+                glm::vec2 pt = sOrigin + r1 * cosf(ang) + r2 * sinf(ang);
+                glVertex2f(pt.x, pt.y);
+            }
+            glEnd();
         }
-        glColor3f(color.x, color.y, color.z);
-        glBegin(GL_LINES);
-        glVertex2f(sOrigin.x, sOrigin.y);
-        glVertex2f(sEnd.x, sEnd.y);
-        glEnd();
+    } else {
+        // Translate mode: draw axis lines
+        for (int i = 0; i < 3; ++i) {
+            GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
+            glm::vec3 dir = GizmoAxisDir(axis);
+            glm::vec2 sEnd = ProjectToScreen(origin + dir * axisLen, vp);
+            if (sEnd.x < -1e4f || sEnd.x > 1e4f) continue;
+
+            glm::vec3 color;
+            switch (axis) {
+                case GizmoAxis::X: color = (gizmo_.active == axis) ? glm::vec3(1.f, 0.6f, 0.f) : glm::vec3(1.f, 0.f, 0.f); break;
+                case GizmoAxis::Y: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 1.f, 0.f) : glm::vec3(0.f, 1.f, 0.f); break;
+                case GizmoAxis::Z: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 0.6f, 1.f) : glm::vec3(0.f, 0.f, 1.f); break;
+                default: break;
+            }
+            glColor3f(color.x, color.y, color.z);
+            glBegin(GL_LINES);
+            glVertex2f(sOrigin.x, sOrigin.y);
+            glVertex2f(sEnd.x, sEnd.y);
+            glEnd();
+        }
     }
 
     // Draw origin marker
@@ -1661,6 +1709,88 @@ void App::MoveEntityTo(uint32_t id, const glm::vec3& pos) {
             if (kv.first == "origin") { kv.second = val; found = true; break; }
         }
         if (!found && !kvs.empty()) kvs.emplace_back("origin", val);
+        return;
+    }
+}
+
+// Rotate a vector around an axis by angleDeg (Rodrigues' rotation formula).
+static glm::vec3 RotateVecAroundAxis(const glm::vec3& v, const glm::vec3& axis, float angleDeg) {
+    float a = glm::radians(angleDeg);
+    float ca = cosf(a), sa = sinf(a);
+    glm::vec3 k = glm::normalize(axis);
+    return v * ca + glm::cross(k, v) * sa + k * glm::dot(k, v) * (1.f - ca);
+}
+
+// Rotate a point around a center by angleDeg around an axis.
+static glm::vec3 RotatePointAround(const glm::vec3& p, const glm::vec3& center,
+                                   const glm::vec3& axis, float angleDeg) {
+    return center + RotateVecAroundAxis(p - center, axis, angleDeg);
+}
+
+void App::RotateBrush(uint32_t id, const glm::vec3& center, GizmoAxis axis, float angleDeg) {
+    for (auto& b : brushes_) {
+        if (b.id != id) continue;
+        glm::vec3 dir = GizmoAxisDir(axis);
+        if (glm::length(dir) < 1e-4f) return;
+        std::vector<Plane> newPlanes;
+        newPlanes.reserve(b.planes.size());
+        for (const auto& pl : b.planes) {
+            glm::vec3 n = RotateVecAroundAxis(pl.normal, dir, angleDeg);
+            // Pick a point on the plane closest to the brush center, rotate it
+            // around the center, then recompute dist from the rotated normal.
+            glm::vec3 pOnPlane = center - pl.normal * pl.Evaluate(center);
+            glm::vec3 pRot = RotatePointAround(pOnPlane, center, dir, angleDeg);
+            newPlanes.emplace_back(n, glm::dot(n, pRot));
+        }
+        b.planes = std::move(newPlanes);
+        // Rebuild faceTextures to match plane count if needed
+        if (b.faceTextures.size() != b.planes.size()) {
+            std::vector<std::string> fresh;
+            fresh.reserve(b.planes.size());
+            for (size_t i = 0; i < b.planes.size(); ++i)
+                fresh.push_back(i < b.faceTextures.size() ? b.faceTextures[i] : DefaultMaterial());
+            b.faceTextures = std::move(fresh);
+        }
+        return;
+    }
+}
+
+void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
+    for (auto& e : entities_) {
+        if (e.id != id) continue;
+        auto& kvs = entityKeyValues_[e.id];
+        // Hammer-style angles: "pitch yaw roll" (X=pitch, Y=yaw, Z=roll)
+        int comp = 0;
+        switch (axis) {
+            case GizmoAxis::X: comp = 0; break;
+            case GizmoAxis::Y: comp = 1; break;
+            case GizmoAxis::Z: comp = 2; break;
+            default: return;
+        }
+        float cur[3] = {0.f, 0.f, 0.f};
+        bool found = false;
+        for (auto& kv : kvs) {
+            if (kv.first == "angles") {
+                std::sscanf(kv.second.c_str(), "%f %f %f", &cur[0], &cur[1], &cur[2]);
+                found = true;
+                break;
+            }
+        }
+        cur[comp] += angleDeg;
+        // Normalize to [-180, 180]
+        for (int i = 0; i < 3; ++i) {
+            while (cur[i] > 180.f) cur[i] -= 360.f;
+            while (cur[i] < -180.f) cur[i] += 360.f;
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.2f %.2f %.2f", cur[0], cur[1], cur[2]);
+        if (found) {
+            for (auto& kv : kvs) {
+                if (kv.first == "angles") { kv.second = buf; break; }
+            }
+        } else {
+            kvs.emplace_back("angles", buf);
+        }
         return;
     }
 }
@@ -1722,16 +1852,37 @@ bool App::UpdateGizmoInteraction() {
 
     glm::vec2 sOrigin = ProjectToScreen(targetOrigin, *vp);
 
-    // Detect hover over an axis
+    // Detect hover over an axis / rotation ring
     GizmoAxis hover = GizmoAxis::None;
     const float threshold = 12.f;
     if (!gizmo_.dragging) {
         for (int i = 0; i < 3; ++i) {
-            glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
-            if (sOrigin.x < -1e4f || sEnd.x < -1e4f) continue;
-            float t = 0.f;
-            if (ScreenPointToAxisDistance(sOrigin, sEnd, localMouse, threshold, t)) {
-                hover = static_cast<GizmoAxis>(i + 1);
+            GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
+            glm::vec3 dir = GizmoAxisDir(axis);
+            if (gizmoMode_ == GizmoMode::Translate) {
+                glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
+                if (sOrigin.x < -1e4f || sEnd.x < -1e4f) continue;
+                float t = 0.f;
+                if (ScreenPointToAxisDistance(sOrigin, sEnd, localMouse, threshold, t)) {
+                    hover = axis;
+                }
+            } else {
+                // Rotate mode: hover if mouse is near the rotation ring radius.
+                glm::vec3 worldUp(0.f, 0.f, 1.f);
+                glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
+                if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
+                glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
+                glm::vec2 sT1 = ProjectToScreen(targetOrigin + t1 * axisLen, *vp);
+                glm::vec2 sT2 = ProjectToScreen(targetOrigin + t2 * axisLen, *vp);
+                glm::vec2 r1 = sT1 - sOrigin;
+                glm::vec2 r2 = sT2 - sOrigin;
+                float radius = (glm::length(r1) + glm::length(r2)) * 0.5f;
+                if (radius < 1e-4f) continue;
+                glm::vec2 local = localMouse - sOrigin;
+                float radial = glm::length(local);
+                if (std::abs(radial - radius) < threshold) {
+                    hover = axis;
+                }
             }
         }
     }
@@ -1748,22 +1899,46 @@ bool App::UpdateGizmoInteraction() {
         }
     } else {
         if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
-            // Commit the live-previewed move as a single undoable command.
-            glm::vec3 finalPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
-            if (finalPos != gizmo_.origin) {
+            if (gizmoMode_ == GizmoMode::Translate) {
+                // Commit the live-previewed move as a single undoable command.
+                glm::vec3 finalPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
+                if (finalPos != gizmo_.origin) {
+                    uint32_t id = gizmo_.targetId;
+                    bool brush = gizmo_.isBrush;
+                    glm::vec3 oldPos = gizmo_.origin;
+                    glm::vec3 newPos = finalPos;
+                    auto apply = [this, id, brush](const glm::vec3& p) {
+                        if (brush) MoveBrushTo(id, p); else MoveEntityTo(id, p);
+                    };
+                    undoStack_.Push(std::make_unique<LambdaCommand<
+                        std::function<void()>,
+                        std::function<void()>>>(
+                        [apply, newPos]() { apply(newPos); },
+                        [apply, oldPos]() { apply(oldPos); },
+                        brush ? "Move Brush" : "Move Entity"));
+                }
+            } else {
+                // Commit rotation as a single undoable command.
                 uint32_t id = gizmo_.targetId;
                 bool brush = gizmo_.isBrush;
-                glm::vec3 oldPos = gizmo_.origin;
-                glm::vec3 newPos = finalPos;
-                auto apply = [this, id, brush](const glm::vec3& p) {
-                    if (brush) MoveBrushTo(id, p); else MoveEntityTo(id, p);
-                };
-                undoStack_.Push(std::make_unique<LambdaCommand<
-                    std::function<void()>,
-                    std::function<void()>>>(
-                    [apply, newPos]() { apply(newPos); },
-                    [apply, oldPos]() { apply(oldPos); },
-                    brush ? "Move Brush" : "Move Entity"));
+                GizmoAxis axis = gizmo_.active;
+                float angle = gizmo_.offset[(int)axis - 1];
+                if (std::abs(angle) > 0.5f) {
+                    auto apply = [this, id, brush, axis, angle]() {
+                        if (brush) RotateBrush(id, gizmo_.origin, axis, angle);
+                        else RotateEntity(id, axis, angle);
+                    };
+                    // Inverse rotation for undo
+                    auto undo = [this, id, brush, axis, angle]() {
+                        if (brush) RotateBrush(id, gizmo_.origin, axis, -angle);
+                        else RotateEntity(id, axis, -angle);
+                    };
+                    undoStack_.Push(std::make_unique<LambdaCommand<
+                        std::function<void()>,
+                        std::function<void()>>>(
+                        apply, undo,
+                        brush ? "Rotate Brush" : "Rotate Entity"));
+                }
             }
         }
         gizmo_.dragging = false;
@@ -1771,23 +1946,59 @@ bool App::UpdateGizmoInteraction() {
         return false;
     }
 
-    // Apply translation while dragging
+    // Apply transform while dragging
     if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
-        glm::vec2 delta = localMouse - gizmo_.dragStartScreen;
-        glm::vec3 dir = GizmoAxisDir(gizmo_.active);
-        glm::vec2 sEnd = ProjectToScreen(targetOrigin + dir * axisLen, *vp);
-        if (sOrigin.x < -1e4f || sEnd.x < -1e4f) return true;
-        glm::vec2 axisVec = sEnd - sOrigin;
-        float screenLen = glm::length(axisVec);
-        if (screenLen < 1e-4f) return true;
-        glm::vec2 axisDir2D = axisVec / screenLen;
-        float dist = glm::dot(delta, axisDir2D);
-        float scale = axisLen / screenLen;
-        gizmo_.offset = dir * (dist * scale);
+        if (gizmoMode_ == GizmoMode::Translate) {
+            glm::vec2 delta = localMouse - gizmo_.dragStartScreen;
+            glm::vec3 dir = GizmoAxisDir(gizmo_.active);
+            glm::vec2 sEnd = ProjectToScreen(targetOrigin + dir * axisLen, *vp);
+            if (sOrigin.x < -1e4f || sEnd.x < -1e4f) return true;
+            glm::vec2 axisVec = sEnd - sOrigin;
+            float screenLen = glm::length(axisVec);
+            if (screenLen < 1e-4f) return true;
+            glm::vec2 axisDir2D = axisVec / screenLen;
+            float dist = glm::dot(delta, axisDir2D);
+            float scale = axisLen / screenLen;
+            gizmo_.offset = dir * (dist * scale);
 
-        glm::vec3 curPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
-        if (isBrush) MoveBrushTo(targetId, curPos);
-        else MoveEntityTo(targetId, curPos);
+            glm::vec3 curPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
+            if (isBrush) MoveBrushTo(targetId, curPos);
+            else MoveEntityTo(targetId, curPos);
+        } else {
+            // Rotate mode: compute angle from mouse position around the ring.
+            GizmoAxis axis = gizmo_.active;
+            int comp = (int)axis - 1;
+            glm::vec3 dir = GizmoAxisDir(axis);
+            glm::vec3 worldUp(0.f, 0.f, 1.f);
+            glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
+            if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
+            glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
+            glm::vec2 sT1 = ProjectToScreen(targetOrigin + t1 * axisLen, *vp);
+            glm::vec2 sT2 = ProjectToScreen(targetOrigin + t2 * axisLen, *vp);
+            glm::vec2 r1 = sT1 - sOrigin;
+            glm::vec2 r2 = sT2 - sOrigin;
+            float len1 = glm::length(r1), len2 = glm::length(r2);
+            if (len1 < 1e-4f || len2 < 1e-4f) return true;
+            glm::vec2 e1 = r1 / len1, e2 = r2 / len2;
+            glm::vec2 local = localMouse - sOrigin;
+            float u = glm::dot(local, e1);
+            float v = glm::dot(local, e2);
+            float curAngle = glm::degrees(atan2f(v, u));
+
+            glm::vec2 startLocal = gizmo_.dragStartScreen - sOrigin;
+            float su = glm::dot(startLocal, e1);
+            float sv = glm::dot(startLocal, e2);
+            float startAngleComputed = glm::degrees(atan2f(sv, su));
+            // delta with wraparound handling
+            float delta = curAngle - startAngleComputed;
+            while (delta > 180.f) delta -= 360.f;
+            while (delta < -180.f) delta += 360.f;
+            gizmo_.offset[comp] = delta;
+
+            glm::vec3 curOrigin = gizmo_.origin;  // rotation pivot stays at origin
+            if (isBrush) RotateBrush(targetId, curOrigin, axis, delta);
+            else RotateEntity(targetId, axis, delta);
+        }
     }
 
     return gizmo_.dragging;
