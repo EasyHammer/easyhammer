@@ -7,6 +7,7 @@
 #include "EasyHammer/VMF.h"
 #include "EasyHammer/SteamDetection.h"
 #include "EasyHammer/VPKMount.h"
+#include "EasyHammer/VTFLoader.h"
 #include "EasyHammer/FGDParse.h"
 #include "EasyHammer/EntityIO.h"
 #include "EasyHammer/Compile.h"
@@ -19,12 +20,24 @@
 #include <memory>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <filesystem>
 #include <glm/glm.hpp>
 
 // Active editing tool
-enum class ToolType { Selection, Block, Clip, Vertex };
+enum class ToolType { Selection, Block, Clip, Vertex, Entity };
+
+// Placement modes for the Beginner palette / entity tool
+enum class PlacementKind { None, BrushWall, BrushCube, Entity };
+
+struct PlacementState {
+    bool active = false;
+    PlacementKind kind = PlacementKind::None;
+    std::string label;         // UI label e.g. "Button"
+    std::string entityClass;   // resolved Portal 2 classname
+};
+
 
 // In-progress block creation state (2D drag in an orthographic viewport)
 struct BlockToolState {
@@ -51,6 +64,14 @@ struct ClipToolState {
 // undo/redo stack, selection, and the four viewports.
 class App {
 public:
+    // Placed map entity
+    struct PlacedEntity {
+        uint32_t id = 0;
+        std::string className;
+        glm::vec3 origin = glm::vec3(0.f);
+        std::string targetname;
+    };
+
     App();
     ~App();
 
@@ -93,6 +114,12 @@ private:
 
     // World geometry rendering
     void RenderBrushInViewport(Brush& brush, Viewport& vp);
+    void RenderScene(Viewport& vp);
+    void RenderViewportOverlays(Viewport& vp);
+    void DrawBrush2D(Brush& brush, Viewport& vp);
+    void DrawBrush3D(Brush& brush, Viewport& vp);
+    void DrawEntity(Viewport& vp, const PlacedEntity& ent);
+    void RenderPlacementGhost(Viewport& vp);
 
     // File dialogs
     void ShowOpenDialog();
@@ -100,12 +127,37 @@ private:
 
     // Block tool: create a brush from the current drag rectangle
     void CommitBlockBrush();
+    bool UpdateBlockToolInteraction();
+    void CreateBoxBrush(const glm::vec3& minP, const glm::vec3& maxP, const std::string& material);
 
     // Portal 2 asset loading
     void AutoDetectPortal2();
     void LoadFGD();
     void LoadTextures();
     void RenderAssetBrowser();
+    void RenderTextureApplier();
+    unsigned int GetTextureGL(const std::string& name);
+    void ClearTextureCache();
+    void ApplyTextureToSelection(int faceSel);
+    std::string DefaultMaterial() const;
+    std::string ResolveEntityClass(const std::vector<std::string>& candidates) const;
+
+    // Viewport helpers
+    Viewport* HoveredViewport();
+    Viewport* ViewportOfType(Viewport::Type t);
+    glm::vec3 MouseToWorldOnPlane(const glm::vec2& local, const Viewport& vp) const;
+    glm::vec3 SnapToGrid(const glm::vec3& p) const;
+    glm::vec3 PlacementPosition() const;
+    uint32_t PickEntity(Viewport& vp, const glm::vec2& local, float threshold) const;
+    uint32_t PickBrush(Viewport& vp, const glm::vec2& local) const;
+
+    // Placement / selection interaction
+    void BeginPlacement(PlacementKind kind, const std::string& label, const std::string& entityClass = "");
+    void CancelPlacement();
+    void UpdatePlacementInteraction();
+    bool UpdateSelectionInteraction();
+    bool UpdateEntityToolInteraction();
+    void DeleteSelection();
 
     // Milestone 4: entity I/O, helpers, compile
     void RenderEntityLinks(Viewport& vp);
@@ -116,11 +168,15 @@ private:
     void RenderCordonBounds(Viewport& vp);
     void RenderCompileDialog();
     void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
+    uint32_t AddEntity(const glm::vec3& origin, const std::string& className);
+    void RemoveEntity(uint32_t id);
     void HandleCompileKey(const SDL_Keysym& key);
 
     // Transform gizmo (translate) -- Milestone 2
     enum class GizmoAxis { None, X, Y, Z };
     bool UpdateGizmoInteraction();
+    void MoveBrushTo(uint32_t id, const glm::vec3& center);
+    void MoveEntityTo(uint32_t id, const glm::vec3& pos);
     void RenderTransformGizmo(Viewport& vp);
     glm::vec2 ProjectToScreen(const glm::vec3& world, const Viewport& vp) const;
     bool ScreenPointToAxisDistance(const glm::vec2& p0, const glm::vec2& p1,
@@ -169,6 +225,7 @@ private:
         bool dragging = false;
         uint32_t targetId = 0;
         bool isBrush = false;
+        Viewport::Type view = Viewport::Type::Perspective3D;
         glm::vec3 origin = glm::vec3(0.f);       // object origin at drag start
         glm::vec2 dragStartScreen = glm::vec2(0.f);
         glm::vec3 offset = glm::vec3(0.f);        // accumulated translation
@@ -195,6 +252,8 @@ private:
         glm::vec3 dragOffset = glm::vec3(0.f);
     };
     VertexToolState vertexTool_;
+    bool vertexUndoPushed_ = false;
+    Brush vertexUndoBrush_;
 
     // --- Portal 2 assets (Milestone 3) ---
     std::filesystem::path portal2Dir_;         // auto-detected or manually set
@@ -209,16 +268,30 @@ private:
     uint32_t selectedEntityId_ = 0;            // currently selected placed entity (for properties)
     bool entitySmartEdit_ = true;              // SmartEdit (Beginner) vs Raw KeyValues (Advanced)
 
+    // Texture decoding cache (name -> GL texture, 0 = failed/missing)
+    std::unordered_map<std::string, unsigned int> glTextures_;
+    std::unordered_map<std::string, std::pair<int, int>> textureDims_;
+    bool textureApplierOpen_ = false;
+    char textureFilter_[64] = "";
+    int applyFaceSel_ = 0;                     // 0 = all faces, 1..6 = specific face
+    char assetTexFilter_[64] = "";
+    char assetEntityFilter_[64] = "";
+    std::string textureStatus_;
+
+    // Beginner/entity placement mode
+    PlacementState placement_;
+    glm::vec3 placementPos_ = glm::vec3(0.f);
+    Viewport::Type placementView_ = Viewport::Type::TopXY;
+    bool hasPlacementPos_ = false;
+    int gridSnap_ = 16;
+    float blockThickness_ = 128.f;
+    bool prevLeftDown_ = false;
+    bool prevRightDown_ = false;
+
     // Per-entity raw keyvalue storage (key -> value)
     std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> entityKeyValues_;
 
     // --- Placed entities (Milestone 4) ---
-    struct PlacedEntity {
-        uint32_t id = 0;
-        std::string className;
-        glm::vec3 origin = glm::vec3(0.f);
-        std::string targetname;
-    };
     std::vector<PlacedEntity> entities_;
     EntityIO entityIO_;
 
@@ -226,6 +299,7 @@ private:
     uint32_t linkSourceId_ = 0;
     bool linkDragging_ = false;
     glm::vec2 linkStartScreen_ = glm::vec2(0.f);
+    Viewport::Type linkView_ = Viewport::Type::Perspective3D;
 
     uint32_t nextBrushId_ = 1;
 
@@ -252,5 +326,5 @@ private:
     bool showAxes_ = true;
     bool openFileDialog_ = false;
     bool saveFileDialog_ = false;
-    char filePath_[512] = "";
+    char filePath_[512] = "untitled.vmf";
 };

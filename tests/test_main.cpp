@@ -11,6 +11,9 @@ int main() {
     if (!test_plane_flip()) { printf("FAIL: plane_flip\n"); failed++; }
     if (!test_aabb_intersects_plane()) { printf("FAIL: aabb_intersects_plane\n"); failed++; }
     if (!test_brush_contains()) { printf("FAIL: brush_contains\n"); failed++; }
+    if (!test_brush_compute_bounds()) { printf("FAIL: brush_compute_bounds\n"); failed++; }
+    if (!test_brush_compute_bounds_empty()) { printf("FAIL: brush_compute_bounds_empty\n"); failed++; }
+    if (!test_brush_clip_by_plane()) { printf("FAIL: brush_clip_by_plane\n"); failed++; }
 
     printf("\n=== VMF Round-Trip Tests ===\n");
     if (!test_vmf_roundtrip()) { printf("FAIL: vmf_roundtrip\n"); failed++; }

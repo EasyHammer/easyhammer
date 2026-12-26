@@ -2,6 +2,7 @@
 
 #include <SDL2/SDL.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <backends/imgui_impl_sdl2.h>
 #include <backends/imgui_impl_opengl3.h>
 
@@ -14,6 +15,9 @@
 #include <algorithm>
 #include <fstream>
 #include <cmath>
+#include <cctype>
+#include <cstdlib>
+#include <set>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,7 +35,7 @@ bool App::Init() {
     }
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
@@ -111,7 +115,7 @@ bool App::Init() {
     style.ItemSpacing      = ImVec2(4.f, 4.f);
 
     ImGui_ImplSDL2_InitForOpenGL(window_, glContext_);
-    ImGui_ImplOpenGL3_Init("#version 330");
+    ImGui_ImplOpenGL3_Init("#version 150");
 
     vp3D_   = std::make_unique<Viewport>(Viewport::Type::Perspective3D, "3D Perspective");
     vpTop_  = std::make_unique<Viewport>(Viewport::Type::TopXY,         "Top X/Y");
@@ -155,11 +159,20 @@ void App::Shutdown() {
 
 void App::setEditorMode(EditorMode m) {
     editorMode_ = m;
+    if (m == EditorMode::Beginner && activeTool_ == ToolType::Vertex) {
+        setActiveTool(ToolType::Selection);
+    }
 }
 
 void App::setActiveTool(ToolType t) {
     activeTool_ = t;
     blockTool_.active = false;
+    clipTool_.active = false;
+    vertexTool_.dragging = false;
+    placement_.active = false;
+    placement_.kind = PlacementKind::None;
+    placement_.label.clear();
+    placement_.entityClass.clear();
 }
 
 void App::AutoDetectPortal2() {
@@ -194,20 +207,40 @@ void App::LoadFGD() {
 
 void App::LoadTextures() {
     if (portal2Dir_.empty()) return;
+    ClearTextureCache();
     std::filesystem::path vpkPath = SteamDetection::Pak01Path(portal2Dir_);
     if (vpkMount_.Open(vpkPath)) {
         textureList_ = vpkMount_.ListTextures("materials/");
         texturesLoaded_ = true;
         fprintf(stderr, "Textures loaded: %zu from %s\n",
                 textureList_.size(), vpkPath.string().c_str());
+        // Pick a friendly default texture for new brushes
+        auto hasTex = [this](const std::string& n) {
+            for (const auto& t : textureList_) if (t.name == n) return true;
+            return false;
+        };
+        if (selectedTexture_.empty() || !hasTex(selectedTexture_)) {
+            if (hasTex("brick/brickwall001a")) selectedTexture_ = "brick/brickwall001a";
+            else if (hasTex("metalwalls/metalwall_office_001")) selectedTexture_ = "metalwalls/metalwall_office_001";
+            else if (!textureList_.empty()) selectedTexture_ = textureList_.front().name;
+        }
     } else {
         fprintf(stderr, "Failed to open VPK: %s\n", vpkPath.string().c_str());
     }
 }
 
+std::string App::DefaultMaterial() const {
+    if (!selectedTexture_.empty()) return selectedTexture_;
+    if (!textureList_.empty()) return textureList_.front().name;
+    return "tools/toolstrigger";
+}
+
 void App::HandleCompileKey(const SDL_Keysym& key) {
     if (key.sym == SDLK_F9 && !(key.mod & KMOD_CTRL)) {
         compileDialogOpen_ = true;
+    }
+    if (key.sym == SDLK_F7 && !(key.mod & KMOD_CTRL)) {
+        textureApplierOpen_ = !textureApplierOpen_;
     }
 }
 
@@ -228,6 +261,20 @@ void App::ProcessInput() {
                 if (e.key.repeat == 0 && undoStack_.CanUndo()) undoStack_.Undo();
             } else if (ctrl && k.sym == SDLK_y) {
                 if (e.key.repeat == 0 && undoStack_.CanRedo()) undoStack_.Redo();
+            } else if (ctrl && k.sym == SDLK_s) {
+                if (e.key.repeat == 0) { saveFileDialog_ = true; }
+            } else if (ctrl && k.sym == SDLK_o) {
+                if (e.key.repeat == 0) { openFileDialog_ = true; }
+            } else if (!ctrl && e.key.repeat == 0 && k.sym >= SDLK_1 && k.sym <= SDLK_5) {
+                int idx = k.sym - SDLK_1;
+                ToolType tools[5] = { ToolType::Selection, ToolType::Block, ToolType::Clip, ToolType::Vertex, ToolType::Entity };
+                if (idx == 3 && editorMode_ != EditorMode::Advanced) {
+                    // Vertex tool is Advanced only
+                } else {
+                    setActiveTool(tools[idx]);
+                }
+            } else if (e.key.repeat == 0 && (k.sym == SDLK_DELETE || k.sym == SDLK_BACKSPACE)) {
+                DeleteSelection();
             } else if (k.sym == SDLK_RETURN || k.sym == SDLK_KP_ENTER) {
                 if (activeTool_ == ToolType::Block && blockTool_.active) {
                     CommitBlockBrush();
@@ -236,62 +283,613 @@ void App::ProcessInput() {
                     ApplyClip();
                 }
             } else if (k.sym == SDLK_ESCAPE) {
-                blockTool_.active = false;
-                clipTool_.active = false;
+                if (placement_.active) {
+                    CancelPlacement();
+                } else {
+                    blockTool_.active = false;
+                    clipTool_.active = false;
+                    vertexTool_.dragging = false;
+                    if (gizmo_.dragging) { gizmo_.dragging = false; gizmo_.active = GizmoAxis::None; }
+                }
             }
         }
     }
 
-    const Uint8* keys = SDL_GetKeyboardState(nullptr);
-    const float moveSpeed = 4.f;
-    const float rotSpeed = 1.5f;
+    ImGuiIO& io = ImGui::GetIO();
 
-    // Transform gizmo drag (Selection tool)
-    UpdateGizmoInteraction();
-
-    // Entity link drag-to-connect (Selection tool, Beginner)
-    UpdateEntityLinkInteraction();
-
-    // Clip tool drag (Selection tool)
-    UpdateClipToolInteraction();
-
-    // Vertex manipulation drag (Selection tool, Advanced)
-    UpdateVertexToolInteraction();
-
-    int mx, my;
-    Uint32 buttons = SDL_GetMouseState(&mx, &my);
-    bool rmb = buttons & SDL_BUTTON(SDL_BUTTON_RIGHT);
-
-    if (rmb && ImGui::GetIO().WantCaptureMouse == false) {
-        int relx, rely;
-        SDL_GetRelativeMouseState(&relx, &rely);
-        vp3D_->yaw   += relx * rotSpeed * 0.1f;
-        vp3D_->pitch += rely * rotSpeed * 0.1f;
-        vp3D_->pitch = std::clamp(vp3D_->pitch, -89.f, 89.f);
-
-        glm::vec3 forward(
-            cosf(glm::radians(vp3D_->yaw)) * cosf(glm::radians(vp3D_->pitch)),
-            sinf(glm::radians(vp3D_->yaw)) * cosf(glm::radians(vp3D_->pitch)),
-            sinf(glm::radians(vp3D_->pitch)));
-        glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.f, 0.f, 1.f)));
-        glm::vec3 up = glm::cross(right, forward);
-
-        if (keys[SDL_SCANCODE_W]) vp3D_->eye += forward * moveSpeed;
-        if (keys[SDL_SCANCODE_S]) vp3D_->eye -= forward * moveSpeed;
-        if (keys[SDL_SCANCODE_A]) vp3D_->eye -= right * moveSpeed;
-        if (keys[SDL_SCANCODE_D]) vp3D_->eye += right * moveSpeed;
-        if (keys[SDL_SCANCODE_R]) vp3D_->eye += up * moveSpeed;
-        if (keys[SDL_SCANCODE_F]) vp3D_->eye -= up * moveSpeed;
-        vp3D_->target = vp3D_->eye + forward;
+    if (placement_.active) {
+        UpdatePlacementInteraction();
+        UpdateSelectionInteraction();  // allow selecting existing objects while not clicking to place? no-op mostly
+    } else if (activeTool_ == ToolType::Entity) {
+        UpdateEntityToolInteraction();
     } else {
-        SDL_SetRelativeMouseMode(SDL_FALSE);
+        // Selection tool: gizmo first, then links, then picking
+        UpdateGizmoInteraction();
+        UpdateEntityLinkInteraction();
+        UpdateSelectionInteraction();
+        UpdateBlockToolInteraction();
+        UpdateClipToolInteraction();
+        UpdateVertexToolInteraction();
     }
+
+    prevLeftDown_ = io.MouseDown[0];
+    prevRightDown_ = io.MouseDown[1];
+}
+
+// --- Viewport helpers -------------------------------------------------------
+
+Viewport* App::HoveredViewport() {
+    if (vp3D_ && vp3D_->hovered()) return vp3D_.get();
+    if (vpTop_ && vpTop_->hovered()) return vpTop_.get();
+    if (vpFront_ && vpFront_->hovered()) return vpFront_.get();
+    if (vpSide_ && vpSide_->hovered()) return vpSide_.get();
+    return nullptr;
+}
+
+Viewport* App::ViewportOfType(Viewport::Type t) {
+    switch (t) {
+        case Viewport::Type::Perspective3D: return vp3D_.get();
+        case Viewport::Type::TopXY: return vpTop_.get();
+        case Viewport::Type::FrontYZ: return vpFront_.get();
+        case Viewport::Type::SideXZ: return vpSide_.get();
+    }
+    return vp3D_.get();
+}
+
+glm::vec3 App::SnapToGrid(const glm::vec3& p) const {
+    float s = (float)std::max(1, gridSnap_);
+    return glm::vec3(std::round(p.x / s) * s,
+                     std::round(p.y / s) * s,
+                     std::round(p.z / s) * s);
+}
+
+// Unproject a viewport-local pixel onto the view's ground plane
+// (Top: z=0, Front: y=0, Side: x=0, 3D: z=0).
+glm::vec3 App::MouseToWorldOnPlane(const glm::vec2& local, const Viewport& vp) const {
+    ImVec2 cs = vp.contentSize();
+    float w = std::max(1.f, cs.x);
+    float h = std::max(1.f, cs.y);
+    float ndcX = (2.f * local.x) / w - 1.f;
+    float ndcY = 1.f - (2.f * local.y) / h;
+
+    glm::mat4 invProj = glm::inverse(vp.GetProjMatrix());
+    glm::vec4 viewPos = invProj * glm::vec4(ndcX, ndcY, -1.f, 1.f);
+    if (viewPos.w == 0.f) return vp.eye;
+    viewPos /= viewPos.w;
+    glm::vec4 worldPos = glm::inverse(vp.GetViewMatrix()) * viewPos;
+    if (worldPos.w == 0.f) return vp.target;
+    worldPos /= worldPos.w;
+
+    glm::vec3 rayOrigin = vp.type() == Viewport::Type::Perspective3D ? vp.eye : glm::vec3(worldPos);
+    glm::vec3 rayDir;
+    if (vp.type() == Viewport::Type::Perspective3D) {
+        rayDir = glm::normalize(glm::vec3(worldPos) - vp.eye);
+    } else {
+        // Orthographic: direction is the view forward axis
+        glm::vec3 fwd = vp.target - vp.eye;
+        if (glm::length(fwd) < 1e-5f) fwd = glm::vec3(0.f, 0.f, -1.f);
+        rayDir = glm::normalize(fwd);
+    }
+
+    glm::vec3 planeNormal, planePoint;
+    if (vp.type() == Viewport::Type::FrontYZ) {
+        // Front view looks along X: its picture plane is x = 0
+        planeNormal = glm::vec3(1.f, 0.f, 0.f);
+        planePoint = glm::vec3(0.f, 0.f, 0.f);
+    } else if (vp.type() == Viewport::Type::SideXZ) {
+        // Side view looks along Y: its picture plane is y = 0
+        planeNormal = glm::vec3(0.f, 1.f, 0.f);
+        planePoint = glm::vec3(0.f, 0.f, 0.f);
+    } else {
+        planeNormal = glm::vec3(0.f, 0.f, 1.f);
+        planePoint = glm::vec3(0.f, 0.f, 0.f);
+    }
+
+    float denom = glm::dot(planeNormal, rayDir);
+    if (std::abs(denom) < 1e-6f) {
+        return vp.type() == Viewport::Type::Perspective3D ? vp.target : glm::vec3(worldPos);
+    }
+    float t = glm::dot(planeNormal, planePoint - rayOrigin) / denom;
+    if (vp.type() == Viewport::Type::Perspective3D && t < 0.f) {
+        // Looking away from the ground plane: use a point in front of camera
+        return vp.eye + rayDir * 256.f;
+    }
+    return rayOrigin + rayDir * t;
+}
+
+// --- Placement --------------------------------------------------------------
+
+void App::BeginPlacement(PlacementKind kind, const std::string& label, const std::string& entityClass) {
+    placement_.active = true;
+    placement_.kind = kind;
+    placement_.label = label;
+    placement_.entityClass = entityClass;
+    hasPlacementPos_ = false;
+    blockTool_.active = false;
+    clipTool_.active = false;
+    fprintf(stderr, "Placement mode: %s%s%s\n", label.c_str(),
+            entityClass.empty() ? "" : " -> ", entityClass.c_str());
+}
+
+void App::CancelPlacement() {
+    placement_.active = false;
+    placement_.kind = PlacementKind::None;
+    placement_.label.clear();
+    placement_.entityClass.clear();
+    hasPlacementPos_ = false;
+}
+
+std::string App::ResolveEntityClass(const std::vector<std::string>& candidates) const {
+    for (const auto& c : candidates) {
+        if (fgdLoaded_ && FindEntity(fgdDoc_, c)) return c;
+    }
+    return candidates.empty() ? std::string() : candidates.front();
+}
+
+glm::vec3 App::PlacementPosition() const {
+    return placementPos_;
+}
+
+void App::UpdatePlacementInteraction() {
+    ImGuiIO& io = ImGui::GetIO();
+    bool rightPressed = io.MouseDown[1] && !prevRightDown_;
+    if (rightPressed) {
+        CancelPlacement();
+        return;
+    }
+
+    Viewport* hv = HoveredViewport();
+    if (hv) {
+        glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+        glm::vec3 world = MouseToWorldOnPlane(local, *hv);
+        world = SnapToGrid(world);
+        placementPos_ = world;
+        placementView_ = hv->type();
+        hasPlacementPos_ = true;
+
+        bool leftPressed = io.MouseDown[0] && !prevLeftDown_;
+        if (leftPressed) {
+            const std::string mat = DefaultMaterial();
+            if (placement_.kind == PlacementKind::BrushWall || placement_.kind == PlacementKind::BrushCube) {
+                glm::vec3 minP, maxP;
+                if (placement_.kind == PlacementKind::BrushCube) {
+                    float hsz = 32.f;
+                    if (hv->type() == Viewport::Type::TopXY || hv->type() == Viewport::Type::Perspective3D) {
+                        minP = glm::vec3(world.x - hsz, world.y - hsz, world.z);
+                        maxP = glm::vec3(world.x + hsz, world.y + hsz, world.z + 64.f);
+                    } else {
+                        minP = world - glm::vec3(hsz);
+                        maxP = world + glm::vec3(hsz);
+                    }
+                } else {
+                    // Wall panels: 128 x 16 x 128, oriented to the view
+                    if (hv->type() == Viewport::Type::FrontYZ) {
+                        minP = glm::vec3(world.x - 8.f, world.y - 64.f, world.z - 64.f);
+                        maxP = glm::vec3(world.x + 8.f, world.y + 64.f, world.z + 64.f);
+                    } else {
+                        minP = glm::vec3(world.x - 64.f, world.y - 8.f, world.z - 64.f);
+                        maxP = glm::vec3(world.x + 64.f, world.y + 8.f, world.z + 64.f);
+                    }
+                    if (hv->type() == Viewport::Type::TopXY || hv->type() == Viewport::Type::Perspective3D) {
+                        // Stand the wall on the ground plane in Top/3D views
+                        minP.z = world.z;
+                        maxP.z = world.z + 128.f;
+                    }
+                }
+                CreateBoxBrush(minP, maxP, mat);
+                fprintf(stderr, "Placed %s brush: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) mat=%s\n",
+                        placement_.label.c_str(), minP.x, minP.y, minP.z, maxP.x, maxP.y, maxP.z, mat.c_str());
+            } else if (placement_.kind == PlacementKind::Entity && !placement_.entityClass.empty()) {
+                glm::vec3 origin = world;
+                std::string cls = placement_.entityClass;
+                auto idHolder = std::make_shared<uint32_t>(0);
+                undoStack_.Push(std::make_unique<LambdaCommand<
+                    std::function<void()>,
+                    std::function<void()>>>(
+                    [this, origin, cls, idHolder]() {
+                        *idHolder = AddEntity(origin, cls);
+                    },
+                    [this, idHolder]() {
+                        RemoveEntity(*idHolder);
+                    },
+                    "Place Entity"));
+            }
+        }
+    } else {
+        hasPlacementPos_ = false;
+    }
+}
+
+// --- Selection / picking ----------------------------------------------------
+
+uint32_t App::PickEntity(Viewport& vp, const glm::vec2& local, float threshold) const {
+    uint32_t bestId = 0;
+    float bestDist = threshold;
+    for (const auto& e : entities_) {
+        glm::vec2 s = vp.ProjectLocal(e.origin);
+        float d = glm::length(s - local);
+        if (d < bestDist) { bestDist = d; bestId = e.id; }
+    }
+    return bestId;
+}
+
+uint32_t App::PickBrush(Viewport& vp, const glm::vec2& local) const {
+    // Iterate from most recently added (front) to oldest
+    for (auto it = brushes_.rbegin(); it != brushes_.rend(); ++it) {
+        AABB box = it->ComputeBounds();
+        if (box.IsEmpty()) continue;
+        auto corners = box.Corners();
+        glm::vec2 proj[8];
+        bool ok = true;
+        float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+        for (int i = 0; i < 8; ++i) {
+            proj[i] = vp.ProjectLocal(corners[i]);
+            if (proj[i].x < -1e5f || proj[i].x > 1e5f) { ok = false; break; }
+            minX = std::min(minX, proj[i].x); maxX = std::max(maxX, proj[i].x);
+            minY = std::min(minY, proj[i].y); maxY = std::max(maxY, proj[i].y);
+        }
+        if (!ok) continue;
+        // Face-interior pick: mouse inside the projected 2D bounding box.
+        if (local.x >= minX && local.x <= maxX && local.y >= minY && local.y <= maxY) return it->id;
+        if (vp.type() == Viewport::Type::Perspective3D) {
+            // In 3D view also snap to nearby projected edges for precise grabbing.
+            int edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+            for (auto& e : edges) {
+                glm::vec2 d = proj[e[1]] - proj[e[0]];
+                float len2 = glm::dot(d, d);
+                float t = len2 > 0.f ? glm::clamp(glm::dot(local - proj[e[0]], d) / len2, 0.f, 1.f) : 0.f;
+                if (glm::length(local - (proj[e[0]] + d * t)) < 8.f) return it->id;
+            }
+        }
+    }
+    return 0;
+}
+
+bool App::UpdateSelectionInteraction() {
+    if (placement_.active) return false;
+    if (activeTool_ != ToolType::Selection) return false;
+    ImGuiIO& io = ImGui::GetIO();
+    bool leftPressed = io.MouseDown[0] && !prevLeftDown_;
+    if (!leftPressed) return false;
+    if (gizmo_.dragging) return false;
+
+    Viewport* hv = HoveredViewport();
+    if (!hv) return false;
+    glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+
+    bool shift = io.KeyShift;
+    uint32_t entId = PickEntity(*hv, local, 16.f);
+    if (entId != 0) {
+        if (shift) selection_.Toggle(entId);
+        else { selection_.Clear(); selection_.Select(entId); }
+        selectedEntityId_ = entId;
+        for (const auto& e : entities_) {
+            if (e.id == entId) { selectedEntityClass_ = e.className; break; }
+        }
+        return true;
+    }
+    uint32_t brushId = PickBrush(*hv, local);
+    if (brushId != 0) {
+        if (shift) selection_.Toggle(brushId);
+        else { selection_.Clear(); selection_.Select(brushId); }
+        selectedEntityId_ = 0;
+        gizmo_.targetId = 0;
+        return true;
+    }
+    if (!shift) {
+        selection_.Clear();
+        selectedEntityId_ = 0;
+        gizmo_.targetId = 0;
+    }
+    return false;
+}
+
+bool App::UpdateEntityToolInteraction() {
+    if (activeTool_ != ToolType::Entity) return false;
+    ImGuiIO& io = ImGui::GetIO();
+    Viewport* hv = HoveredViewport();
+    if (hv) {
+        glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+        glm::vec3 world = SnapToGrid(MouseToWorldOnPlane(local, *hv));
+        placementPos_ = world;
+        placementView_ = hv->type();
+        hasPlacementPos_ = true;
+        if (!selectedEntityClass_.empty() &&
+            io.MouseDown[0] && !prevLeftDown_) {
+            std::string cls = selectedEntityClass_;
+            glm::vec3 origin = world;
+            auto idHolder = std::make_shared<uint32_t>(0);
+            undoStack_.Push(std::make_unique<LambdaCommand<
+                std::function<void()>,
+                std::function<void()>>>(
+                [this, origin, cls, idHolder]() {
+                    *idHolder = AddEntity(origin, cls);
+                },
+                [this, idHolder]() {
+                    RemoveEntity(*idHolder);
+                },
+                "Place Entity"));
+        }
+    } else {
+        hasPlacementPos_ = false;
+    }
+    return false;
+}
+
+void App::DeleteSelection() {
+    if (selection_.Count() == 0) return;
+    auto ids = selection_.GetSelected();
+    std::vector<size_t> brushIndices;
+    for (uint32_t id : ids) {
+        for (size_t i = 0; i < brushes_.size(); ++i) {
+            if (brushes_[i].id == id) { brushIndices.push_back(i); break; }
+        }
+    }
+    std::sort(brushIndices.begin(), brushIndices.end(), std::greater<size_t>());
+    std::vector<uint32_t> entIds;
+    for (uint32_t id : ids) {
+        for (const auto& e : entities_) {
+            if (e.id == id) { entIds.push_back(id); break; }
+        }
+    }
+    if (brushIndices.empty() && entIds.empty()) return;
+
+    auto removedBrushes = std::make_shared<std::vector<Brush>>();
+    for (size_t idx : brushIndices) removedBrushes->push_back(brushes_[idx]);
+    auto removedEntities = std::make_shared<std::vector<PlacedEntity>>();
+    for (uint32_t id : entIds) {
+        for (const auto& e : entities_) if (e.id == id) removedEntities->push_back(e);
+    }
+
+    undoStack_.Push(std::make_unique<LambdaCommand<
+        std::function<void()>,
+        std::function<void()>>>(
+        [this, brushIndices, removedEntities]() {
+            for (size_t idx : brushIndices) {
+                if (idx < brushes_.size()) brushes_.erase(brushes_.begin() + (std::ptrdiff_t)idx);
+            }
+            for (const auto& e : *removedEntities) RemoveEntity(e.id);
+            selection_.Clear();
+            selectedEntityId_ = 0;
+        },
+        [this, removedBrushes, removedEntities]() {
+            for (const auto& b : *removedBrushes) { brushes_.push_back(b); selection_.Select(b.id); }
+            for (const auto& e : *removedEntities) {
+                entities_.push_back(e);
+                selection_.Select(e.id);
+            }
+        },
+        "Delete Selection"));
+
+    fprintf(stderr, "Deleted %zu brush(es), %zu entity(ies)\n",
+            brushIndices.size(), removedEntities->size());
+}
+
+bool App::UpdateBlockToolInteraction() {
+    if (activeTool_ != ToolType::Block) {
+        return false;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    Viewport* hv = HoveredViewport();
+    bool leftDown = io.MouseDown[0];
+    bool leftPressed = leftDown && !prevLeftDown_;
+
+    if (leftPressed && hv && hv->type() != Viewport::Type::Perspective3D) {
+        glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+        glm::vec3 world = SnapToGrid(MouseToWorldOnPlane(local, *hv));
+        blockTool_.active = true;
+        blockTool_.viewType = hv->type();
+        blockTool_.dragStart = world;
+        blockTool_.dragEnd = world;
+        // Extrusion along the view axis
+        float halfT = blockThickness_ * 0.5f;
+        if (hv->type() == Viewport::Type::TopXY) {
+            blockTool_.minZ = glm::vec3(0.f, 0.f, world.z);
+            blockTool_.maxZ = glm::vec3(0.f, 0.f, world.z + blockThickness_);
+        } else if (hv->type() == Viewport::Type::FrontYZ) {
+            blockTool_.minZ = glm::vec3(world.x - halfT, 0.f, 0.f);
+            blockTool_.maxZ = glm::vec3(world.x + halfT, 0.f, 0.f);
+        } else {
+            blockTool_.minZ = glm::vec3(0.f, world.y - halfT, 0.f);
+            blockTool_.maxZ = glm::vec3(0.f, world.y + halfT, 0.f);
+        }
+        return true;
+    }
+
+    if (blockTool_.active) {
+        if (leftDown && hv && hv->type() == blockTool_.viewType) {
+            glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+            blockTool_.dragEnd = SnapToGrid(MouseToWorldOnPlane(local, *hv));
+        }
+        // Commit on release
+        if (!leftDown) {
+            CommitBlockBrush();
+        }
+        return true;
+    }
+    return false;
+}
+
+// --- Texture pipeline -------------------------------------------------------
+
+unsigned int App::GetTextureGL(const std::string& name) {
+    auto it = glTextures_.find(name);
+    if (it != glTextures_.end()) return it->second;
+    unsigned int tex = 0;
+
+    std::vector<unsigned char> bytes;
+    std::string vtfPath = "materials/" + name + ".vtf";
+    if (vpkMount_.IsOpen()) {
+        auto data = vpkMount_.ReadEntry(vtfPath);
+        if (data) bytes = std::move(*data);
+    }
+    if (bytes.empty() && !portal2Dir_.empty()) {
+        // Loose file fallback (mods / loose materials)
+        const std::filesystem::path candidates[] = {
+            portal2Dir_ / "portal2" / vtfPath,
+            portal2Dir_ / "hl2" / vtfPath,
+            portal2Dir_ / vtfPath,
+        };
+        for (const auto& c : candidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(c, ec)) {
+                std::ifstream f(c, std::ios::binary | std::ios::ate);
+                if (f) {
+                    std::streamsize sz = f.tellg();
+                    if (sz > 0) {
+                        bytes.resize((size_t)sz);
+                        f.seekg(0);
+                        f.read(reinterpret_cast<char*>(bytes.data()), sz);
+                    }
+                }
+                if (!bytes.empty()) break;
+            }
+        }
+    }
+
+    if (!bytes.empty()) {
+        VTFImage img = DecodeVTF(bytes);
+        if (img.ok()) {
+            textureDims_[name] = {img.width, img.height};
+            // Downscale to max 256 for editing previews
+            const int maxDim = 256;
+            int dstW = img.width, dstH = img.height;
+            if (img.width > maxDim || img.height > maxDim) {
+                float s = (float)maxDim / (float)std::max(img.width, img.height);
+                dstW = std::max(1, (int)(img.width * s));
+                dstH = std::max(1, (int)(img.height * s));
+            }
+            std::vector<unsigned char> pixels((size_t)dstW * dstH * 4);
+            if (dstW == img.width && dstH == img.height) {
+                pixels = img.rgba;
+            } else {
+                for (int y = 0; y < dstH; ++y) {
+                    int sy0 = y * img.height / dstH;
+                    int sy1 = std::max(sy0 + 1, (y + 1) * img.height / dstH);
+                    for (int x = 0; x < dstW; ++x) {
+                        int sx0 = x * img.width / dstW;
+                        int sx1 = std::max(sx0 + 1, (x + 1) * img.width / dstW);
+                        uint32_t r = 0, g = 0, b = 0, a = 0, n = 0;
+                        for (int sy = sy0; sy < sy1; ++sy) {
+                            const unsigned char* row = &img.rgba[((size_t)sy * img.width) * 4];
+                            for (int sx = sx0; sx < sx1; ++sx) {
+                                r += row[sx * 4 + 0]; g += row[sx * 4 + 1];
+                                b += row[sx * 4 + 2]; a += row[sx * 4 + 3]; ++n;
+                            }
+                        }
+                        if (n == 0) n = 1;
+                        size_t o = ((size_t)y * dstW + x) * 4;
+                        pixels[o + 0] = (unsigned char)(r / n);
+                        pixels[o + 1] = (unsigned char)(g / n);
+                        pixels[o + 2] = (unsigned char)(b / n);
+                        pixels[o + 3] = (unsigned char)(a / n);
+                    }
+                }
+            }
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, dstW, dstH, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x2901 /*GL_REPEAT*/);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x2901 /*GL_REPEAT*/);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+    }
+
+    glTextures_[name] = tex;
+    return tex;
+}
+
+void App::ClearTextureCache() {
+    for (auto& kv : glTextures_) {
+        if (kv.second != 0) {
+            GLuint t = kv.second;
+            glDeleteTextures(1, &t);
+        }
+    }
+    glTextures_.clear();
+    textureDims_.clear();
+}
+
+void App::ApplyTextureToSelection(int faceSel) {
+    if (selectedTexture_.empty()) {
+        textureStatus_ = "No texture selected.";
+        return;
+    }
+    const auto& sel = selection_.GetSelected();
+    if (sel.empty()) {
+        textureStatus_ = "Select one or more brushes first.";
+        return;
+    }
+
+    struct BrushChange {
+        size_t index;
+        std::vector<std::string> before;
+        std::vector<std::string> after;
+    };
+    auto changes = std::make_shared<std::vector<BrushChange>>();
+    int affected = 0;
+    int faces = 0;
+    for (size_t i = 0; i < brushes_.size(); ++i) {
+        Brush& b = brushes_[i];
+        if (!sel.count(b.id)) continue;
+        if (b.faceTextures.size() < b.planes.size()) {
+            b.faceTextures.resize(b.planes.size(), DefaultMaterial());
+        }
+        BrushChange c;
+        c.index = i;
+        c.before = b.faceTextures;
+        c.after = b.faceTextures;
+        if (faceSel == 0) {
+            for (auto& t : c.after) t = selectedTexture_;
+            faces += (int)c.after.size();
+        } else {
+            int fi = faceSel - 1;
+            if (fi >= 0 && fi < (int)c.after.size()) {
+                c.after[fi] = selectedTexture_;
+                faces++;
+            }
+        }
+        b.faceTextures = c.after;
+        changes->push_back(std::move(c));
+        affected++;
+    }
+    if (affected == 0) {
+        textureStatus_ = "No selected brushes found.";
+        return;
+    }
+
+    std::string texName = selectedTexture_;
+    undoStack_.Push(std::make_unique<LambdaCommand<
+        std::function<void()>,
+        std::function<void()>>>(
+        [this, changes]() {
+            for (const auto& c : *changes) {
+                if (c.index < brushes_.size()) brushes_[c.index].faceTextures = c.after;
+            }
+        },
+        [this, changes]() {
+            for (const auto& c : *changes) {
+                if (c.index < brushes_.size()) brushes_[c.index].faceTextures = c.before;
+            }
+        },
+        "Apply Texture"));
+
+    textureStatus_ = "Applied '" + texName + "' to " + std::to_string(affected) +
+                     " brush(es), " + std::to_string(faces) + " face(s).";
+    fprintf(stderr, "Texture applied: %s -> %d brush(es), %d face(s)\n",
+            texName.c_str(), affected, faces);
 }
 
 void App::RenderTopBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Map", "Ctrl+N")) { brushes_.clear(); entities_.clear(); entityIO_.Clear(); selection_.Clear(); nextBrushId_ = 1; }
+            if (ImGui::MenuItem("New Map", "Ctrl+N")) {
+                brushes_.clear(); entities_.clear(); entityIO_.Clear(); selection_.Clear();
+                entityKeyValues_.clear(); selectedEntityId_ = 0; nextBrushId_ = 1;
+                undoStack_.Clear(); CancelPlacement();
+            }
             if (ImGui::MenuItem("Open...", "Ctrl+O")) { openFileDialog_ = true; }
             if (ImGui::MenuItem("Save", "Ctrl+S")) { saveFileDialog_ = true; }
             if (ImGui::MenuItem("Save As...")) { saveFileDialog_ = true; }
@@ -308,8 +906,10 @@ void App::RenderTopBar() {
             if (ImGui::MenuItem("Clipping Tool", "3")) setActiveTool(ToolType::Clip);
             if (editorMode_ == EditorMode::Advanced) {
                 if (ImGui::MenuItem("Vertex Tool", "4")) setActiveTool(ToolType::Vertex);
-                if (ImGui::MenuItem("Entity Tool", "5")) setActiveTool(ToolType::Selection);
             }
+            if (ImGui::MenuItem("Entity Tool", "5")) setActiveTool(ToolType::Entity);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete Selected", "Del", nullptr, selection_.Count() > 0)) DeleteSelection();
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -318,12 +918,15 @@ void App::RenderTopBar() {
             ImGui::Separator();
             ImGui::MenuItem("Wireframe", nullptr, &showWireframe_);
             if (ImGui::MenuItem("Cordon Bounds", nullptr, &cordonEnabled_)) {}
+            ImGui::Separator();
+            ImGui::MenuItem("Texture Applier", nullptr, &textureApplierOpen_);
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Assets")) {
             if (ImGui::MenuItem("Auto-detect Portal 2")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
             if (ImGui::MenuItem("Load FGD...")) { openFileDialog_ = true; }
             if (ImGui::MenuItem("Load Textures...")) { openFileDialog_ = true; }
+            if (ImGui::MenuItem("Texture Applier")) { textureApplierOpen_ = true; }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Map")) {
@@ -337,6 +940,9 @@ void App::RenderTopBar() {
             if (ImGui::MenuItem("Advanced", nullptr, &advanced)) setEditorMode(EditorMode::Advanced);
             ImGui::EndMenu();
         }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Texture Applier", "F7", &textureApplierOpen_)) {}
+        if (ImGui::MenuItem("Run Map", "F9")) { compileDialogOpen_ = true; }
         ImGui::EndMainMenuBar();
     }
 }
@@ -346,33 +952,38 @@ void App::RenderToolPalette() {
     ImGui::Text("Tool Palette");
     ImGui::Separator();
 
-    const char* toolLabels[] = { "Selection", "Block Tool", "Clipping Tool", "Vertex Tool", "Entity Tool" };
+    const char* toolLabels[] = { "Selection (1)", "Block Tool (2)", "Clipping Tool (3)", "Vertex Tool (4)", "Entity Tool (5)" };
     for (int i = 0; i < 5; ++i) {
         ToolType t = (ToolType)i;
         bool advancedOnly = (t == ToolType::Vertex);
         if (advancedOnly && editorMode_ == EditorMode::Beginner) {
             ImGui::BeginDisabled();
         }
-        bool selected = (activeTool_ == t);
-        if (ImGui::Selectable(toolLabels[i], &selected)) {
+        bool selected = (activeTool_ == t && !placement_.active);
+        if (ImGui::Selectable(toolLabels[i], selected)) {
             setActiveTool(t);
         }
-        if (selected) ImGui::SetItemDefaultFocus();
         if (advancedOnly && editorMode_ == EditorMode::Beginner) {
             ImGui::EndDisabled();
         }
     }
     ImGui::Separator();
 
-    if (activeTool_ == ToolType::Block) {
-        ImGui::Text("Block Tool: drag in 2D view, Enter to create");
+    if (placement_.active) {
+        ImGui::TextColored(ImVec4(0.3f, 0.9f, 1.f, 1.f), "Placing: %s", placement_.label.c_str());
+        if (!placement_.entityClass.empty()) {
+            ImGui::TextDisabled("class: %s", placement_.entityClass.c_str());
+        }
+        ImGui::TextWrapped("Click in any viewport to place. Right-click or Esc to cancel.");
+    } else if (activeTool_ == ToolType::Block) {
+        ImGui::TextWrapped("Block Tool: drag a rectangle in a 2D view to create a brush.");
         if (blockTool_.active) {
             ImGui::TextColored(ImVec4(0.f, 0.8f, 0.f, 1.f), "Drag in progress...");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Create")) CommitBlockBrush();
         }
-    }
-
-    if (activeTool_ == ToolType::Clip) {
-        ImGui::Text("Clipping Tool: drag line in 2D view, Enter to apply");
+    } else if (activeTool_ == ToolType::Clip) {
+        ImGui::TextWrapped("Clipping Tool: drag line in 2D view, Enter to apply");
         ImGui::SameLine();
         if (ImGui::SmallButton("Flip Side")) {
             clipTool_.keepFront = !clipTool_.keepFront;
@@ -380,11 +991,8 @@ void App::RenderToolPalette() {
         if (clipTool_.active) {
             ImGui::TextColored(ImVec4(1.f, 0.8f, 0.f, 1.f), "Drag in progress...");
         }
-        ImGui::SameLine();
         ImGui::Text("Keep: %s", clipTool_.keepFront ? "Front" : "Back");
-    }
-
-    if (activeTool_ == ToolType::Vertex) {
+    } else if (activeTool_ == ToolType::Vertex) {
         ImGui::Text("Vertex Tool (Advanced): drag corner to move");
         if (editorMode_ != EditorMode::Advanced) {
             ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Switch to Advanced mode");
@@ -392,96 +1000,340 @@ void App::RenderToolPalette() {
         if (vertexTool_.dragging) {
             ImGui::TextColored(ImVec4(1.f, 0.f, 0.f, 1.f), "Vertex #%d moving...", vertexTool_.vertexIdx);
         }
+    } else if (activeTool_ == ToolType::Entity) {
+        ImGui::TextWrapped("Entity Tool: pick an entity class in the Assets panel, then click in a viewport to place it.");
+        if (!selectedEntityClass_.empty()) {
+            ImGui::TextColored(ImVec4(0.3f, 0.9f, 1.f, 1.f), "Class: %s", selectedEntityClass_.c_str());
+        }
+    } else if (activeTool_ == ToolType::Selection) {
+        ImGui::TextWrapped("Selection: click to select, drag gizmo to move, drag entity to link. Del deletes.");
     }
 
     ImGui::Separator();
     ImGui::Text("Grid Snap");
-    if (editorMode_ == EditorMode::Beginner) {
-        ImGui::Text("16 / 32 (Beginner)");
-    } else {
-        static int snap = 16;
-        ImGui::SliderInt("##snap", &snap, 1, 64);
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::SliderInt("##snap", &gridSnap_, 1, 64, "%d units");
+    if (gridSnap_ != 1 && gridSnap_ != 2 && gridSnap_ != 4 && gridSnap_ != 8 &&
+        gridSnap_ != 16 && gridSnap_ != 32 && gridSnap_ != 64) {
+        // keep free value (slider allows any), no snapping to power of two
     }
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::SliderFloat("##thickness", &blockThickness_, 16.f, 512.f, "Block depth %.0f");
 
     ImGui::Separator();
     ImGui::Text("Beginner Palette");
-    if (ImGui::Button("Wall", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Cube", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Button", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Faith Plate", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Laser", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Funnel", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Light Bridge", ImVec2(-1, 24))) {}
-    if (ImGui::Button("Exit Door", ImVec2(-1, 24))) {}
+    ImGui::TextDisabled("Click a button, then click in a viewport");
+    struct PaletteBtn { const char* label; PlacementKind kind; std::vector<std::string> classes; };
+    static const PaletteBtn buttons[] = {
+        { "Wall",         PlacementKind::BrushWall, {} },
+        { "Cube",         PlacementKind::BrushCube, {} },
+        { "Button",       PlacementKind::Entity, {"prop_button", "prop_floor_button"} },
+        { "Faith Plate",  PlacementKind::Entity, {"trigger_catapult"} },
+        { "Laser",        PlacementKind::Entity, {"prop_laser_emitter", "prop_laser_catcher", "env_laser"} },
+        { "Funnel",       PlacementKind::Entity, {"prop_funnel", "prop_survival_funnel"} },
+        { "Light Bridge", PlacementKind::Entity, {"prop_light_bridge", "env_light_bridge", "light_bridge"} },
+        { "Exit Door",    PlacementKind::Entity, {"prop_door_rotating_checkpoint", "prop_door_rotating"} },
+    };
+    for (const auto& b : buttons) {
+        bool active = placement_.active && placement_.label == b.label;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.65f, 1.f));
+        if (ImGui::Button(b.label, ImVec2(-1, 24))) {
+            if (active) {
+                CancelPlacement();
+            } else if (b.kind == PlacementKind::Entity) {
+                std::string cls = ResolveEntityClass(b.classes);
+                BeginPlacement(PlacementKind::Entity, b.label, cls);
+                selectedEntityClass_ = cls;
+            } else {
+                BeginPlacement(b.kind, b.label);
+            }
+        }
+        if (active) ImGui::PopStyleColor();
+    }
     ImGui::End();
 }
 
 void App::RenderAssetBrowser() {
-    ImGui::Begin("Assets");
-
     ImGui::Text("Portal 2 Path:");
     if (portal2Dir_.empty()) {
         ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Not detected");
     } else {
-        ImGui::Text("%s", portal2Dir_.string().c_str());
+        ImGui::TextWrapped("%s", portal2Dir_.string().c_str());
     }
     ImGui::InputText("Manual Path", manualSteamPath_, IM_ARRAYSIZE(manualSteamPath_));
     if (ImGui::Button("Detect")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
 
     ImGui::Separator();
-
-    ImGui::Text("FGD Entities: %s", fgdLoaded_ ? "loaded" : "not loaded");
+    ImGui::Text("FGD Entities: %s (%zu)", fgdLoaded_ ? "loaded" : "not loaded", fgdDoc_.entities.size());
     if (ImGui::Button("Reload FGD")) { LoadFGD(); }
 
-    ImGui::Separator();
     ImGui::Text("Entity Tool (from FGD):");
     if (fgdLoaded_) {
-        static char entityFilter[64] = "";
-        ImGui::InputText("Filter", entityFilter, IM_ARRAYSIZE(entityFilter));
+        ImGui::SetNextItemWidth(-1.f);
+        ImGui::InputTextWithHint("##entfilter", "Filter entities...", assetEntityFilter_, IM_ARRAYSIZE(assetEntityFilter_));
 
-        ImGui::BeginChild("EntityList", ImVec2(0, 150), true);
+        ImGui::BeginChild("EntityList", ImVec2(0, 130), true);
+        int shownEnts = 0;
+        std::string flt = assetEntityFilter_;
+        std::transform(flt.begin(), flt.end(), flt.begin(), [](unsigned char c){ return (char)std::tolower(c); });
         for (const auto& ent : fgdDoc_.entities) {
-            if (entityFilter[0] != '\0' && ent.classType.find(entityFilter) == std::string::npos)
-                continue;
-            bool selected = (selectedEntityClass_ == ent.classType);
-            if (ImGui::Selectable(ent.classType.c_str(), &selected)) {
-                selectedEntityClass_ = ent.classType;
+            if (!flt.empty()) {
+                std::string low = ent.classType;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+                if (low.find(flt) == std::string::npos) continue;
             }
+            bool selected = (selectedEntityClass_ == ent.classType);
+            if (ImGui::Selectable(ent.classType.c_str(), selected)) {
+                selectedEntityClass_ = ent.classType;
+                setActiveTool(ToolType::Entity);
+            }
+            if (ImGui::IsItemHovered() && !ent.description.empty()) {
+                ImGui::SetTooltip("%s", ent.description.c_str());
+            }
+            if (++shownEnts >= 500) { ImGui::TextDisabled("... refine filter ..."); break; }
         }
         ImGui::EndChild();
 
-        if (!selectedEntityClass_.empty() && ImGui::Button("Place Entity at Origin")) {
-            PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
+        if (!selectedEntityClass_.empty()) {
+            ImGui::TextWrapped("Selected class: %s", selectedEntityClass_.c_str());
+            if (ImGui::Button("Use with Entity Tool")) {
+                setActiveTool(ToolType::Entity);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Place at Origin")) {
+                PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
+            }
         }
     } else {
         ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Load portal2.fgd first");
     }
 
     ImGui::Separator();
-
-    ImGui::Text("Textures: %s", texturesLoaded_ ? "loaded" : "not loaded");
+    ImGui::Text("Textures: %s (%zu)", texturesLoaded_ ? "loaded" : "not loaded", textureList_.size());
     if (ImGui::Button("Reload Textures")) { LoadTextures(); }
     ImGui::SameLine();
-    ImGui::Text("(%zu textures)", textureList_.size());
+    if (ImGui::Button("Open Texture Applier")) { textureApplierOpen_ = true; }
 
-    ImGui::BeginChild("TextureList", ImVec2(0, 200), true);
-    static char texFilter[64] = "";
-    ImGui::InputText("Filter", texFilter, IM_ARRAYSIZE(texFilter));
+    // Selected texture preview
+    {
+        GLuint previewGL = selectedTexture_.empty() ? 0 : GetTextureGL(selectedTexture_);
+        ImVec2 boxPos = ImGui::GetCursorScreenPos();
+        ImVec2 boxSize(96.f, 96.f);
+        ImGui::GetWindowDrawList()->AddRectFilled(boxPos, ImVec2(boxPos.x + boxSize.x, boxPos.y + boxSize.y),
+                                                  IM_COL32(20, 20, 20, 255));
+        if (previewGL != 0) {
+            ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)previewGL, boxPos,
+                                                 ImVec2(boxPos.x + boxSize.x, boxPos.y + boxSize.y));
+        } else {
+            ImGui::GetWindowDrawList()->AddText(ImVec2(boxPos.x + 8, boxPos.y + 40),
+                                                IM_COL32(140, 140, 140, 255), "No preview");
+        }
+        ImGui::GetWindowDrawList()->AddRect(boxPos, ImVec2(boxPos.x + boxSize.x, boxPos.y + boxSize.y),
+                                            IM_COL32(90, 90, 90, 255));
+        ImGui::Dummy(boxSize);
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        if (selectedTexture_.empty()) ImGui::TextDisabled("(no texture selected)");
+        else ImGui::TextWrapped("%s", selectedTexture_.c_str());
+        auto dimIt = textureDims_.find(selectedTexture_);
+        if (dimIt != textureDims_.end()) {
+            ImGui::TextDisabled("%dx%d", dimIt->second.first, dimIt->second.second);
+        }
+        if (!selectedTexture_.empty() && ImGui::Button("Apply to Selected")) {
+            ApplyTextureToSelection(applyFaceSel_);
+        }
+        ImGui::EndGroup();
+    }
 
-    for (const auto& tex : textureList_) {
-        if (texFilter[0] != '\0' && tex.name.find(texFilter) == std::string::npos)
-            continue;
-        bool selected = (selectedTexture_ == tex.name);
-        if (ImGui::Selectable(tex.name.c_str(), &selected)) {
-            selectedTexture_ = tex.name;
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::InputTextWithHint("##texfilter", "Filter textures...", assetTexFilter_, IM_ARRAYSIZE(assetTexFilter_));
+
+    ImGui::BeginChild("TextureList", ImVec2(0, 210), true);
+    {
+        std::string flt = assetTexFilter_;
+        std::transform(flt.begin(), flt.end(), flt.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+        int shown = 0;
+        const int kMaxThumbs = 80;
+        for (size_t i = 0; i < textureList_.size(); ++i) {
+            const auto& tex = textureList_[i];
+            if (!flt.empty()) {
+                std::string low = tex.name;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+                if (low.find(flt) == std::string::npos) continue;
+            }
+            if (shown >= kMaxThumbs) { ImGui::TextDisabled("... more matches, refine filter ..."); break; }
+            ImGui::PushID((int)i);
+            GLuint gl = GetTextureGL(tex.name);
+            bool clicked = false;
+            ImVec2 thumbPos = ImGui::GetCursorScreenPos();
+            if (gl != 0) {
+                clicked = ImGui::ImageButton("##thumb", (ImTextureID)(intptr_t)gl, ImVec2(36.f, 36.f));
+            } else {
+                clicked = ImGui::Button("?", ImVec2(36.f, 36.f));
+            }
+            if (selectedTexture_ == tex.name) {
+                ImGui::GetWindowDrawList()->AddRect(ImVec2(thumbPos.x - 2, thumbPos.y - 2),
+                                                    ImVec2(thumbPos.x + 38, thumbPos.y + 38),
+                                                    IM_COL32(255, 170, 40, 255), 0.f, 0, 2.f);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tex.name.c_str());
+            if (clicked) selectedTexture_ = tex.name;
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            if (ImGui::Selectable(tex.name.c_str(), selectedTexture_ == tex.name, 0, ImVec2(0, 36.f))) {
+                selectedTexture_ = tex.name;
+            }
+            ImGui::PopID();
+            ++shown;
         }
     }
+    ImGui::EndChild();
+}
+
+void App::RenderTextureApplier() {
+    if (!textureApplierOpen_) return;
+    ImGuiViewport* mv = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(mv->WorkPos.x + mv->WorkSize.x * 0.5f,
+                                   mv->WorkPos.y + mv->WorkSize.y * 0.5f),
+                            ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(780.f, 480.f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Texture Applier / Viewer", &textureApplierOpen_)) {
+        ImGui::End();
+        return;
+    }
+
+    // ---------------- Left column: texture viewer + applier ----------------
+    ImGui::BeginChild("TexViewerCol", ImVec2(250.f, 0.f), true);
+    ImGui::Text("Texture Viewer");
+    ImGui::Separator();
+
+    {
+        const float boxSize = 226.f;
+        ImVec2 boxPos = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(boxPos, ImVec2(boxPos.x + boxSize, boxPos.y + boxSize), IM_COL32(18, 18, 18, 255));
+        GLuint gl = selectedTexture_.empty() ? 0 : GetTextureGL(selectedTexture_);
+        if (gl != 0) {
+            // Aspect-fit the texture inside the preview box
+            float aspect = 1.f;
+            auto dimIt = textureDims_.find(selectedTexture_);
+            if (dimIt != textureDims_.end() && dimIt->second.second > 0) {
+                aspect = (float)dimIt->second.first / (float)dimIt->second.second;
+            }
+            float w = boxSize, h = boxSize;
+            if (aspect >= 1.f) h = boxSize / aspect; else w = boxSize * aspect;
+            ImVec2 p0(boxPos.x + (boxSize - w) * 0.5f, boxPos.y + (boxSize - h) * 0.5f);
+            dl->AddImage((ImTextureID)(intptr_t)gl, p0, ImVec2(p0.x + w, p0.y + h));
+        } else {
+            const char* msg = selectedTexture_.empty() ? "No texture selected" : "Preview unavailable";
+            dl->AddText(ImVec2(boxPos.x + 12.f, boxPos.y + boxSize * 0.5f - 8.f),
+                        IM_COL32(150, 150, 150, 255), msg);
+        }
+        dl->AddRect(boxPos, ImVec2(boxPos.x + boxSize, boxPos.y + boxSize), IM_COL32(110, 110, 110, 255));
+        ImGui::Dummy(ImVec2(boxSize, boxSize));
+    }
+
+    if (selectedTexture_.empty()) {
+        ImGui::TextDisabled("(none)");
+    } else {
+        ImGui::TextWrapped("%s", selectedTexture_.c_str());
+        auto dimIt = textureDims_.find(selectedTexture_);
+        if (dimIt != textureDims_.end()) {
+            ImGui::TextDisabled("Size: %d x %d", dimIt->second.first, dimIt->second.second);
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Applier");
+    const char* faceNames[] = { "All Faces", "-X (West)", "+X (East)", "-Y (South)", "+Y (North)", "-Z (Bottom)", "+Z (Top)" };
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::Combo("##applyface", &applyFaceSel_, faceNames, 7);
+
+    size_t selectedBrushes = 0;
+    for (const auto& b : brushes_) if (selection_.IsSelected(b.id)) selectedBrushes++;
+    ImGui::Text("Selected brushes: %zu", selectedBrushes);
+    ImGui::BeginDisabled(selectedTexture_.empty() || selectedBrushes == 0);
+    if (ImGui::Button("Apply Texture", ImVec2(-1.f, 30.f))) {
+        ApplyTextureToSelection(applyFaceSel_);
+    }
+    ImGui::EndDisabled();
+    if (!textureStatus_.empty()) {
+        ImGui::TextWrapped("%s", textureStatus_.c_str());
+    }
+    ImGui::EndChild();
+
+    // ---------------- Right column: texture browser ----------------
+    ImGui::SameLine();
+    ImGui::BeginChild("TexBrowserCol", ImVec2(0.f, 0.f), true);
+    ImGui::Text("Texture Browser (%zu total)", textureList_.size());
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::InputTextWithHint("##applierfilter", "Filter textures...", textureFilter_, IM_ARRAYSIZE(textureFilter_));
+
+    ImGui::BeginChild("TexGrid", ImVec2(0.f, 0.f), true);
+    {
+        std::string flt = textureFilter_;
+        std::transform(flt.begin(), flt.end(), flt.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+        const float cell = 82.f;
+        float availW = std::max(1.f, ImGui::GetContentRegionAvail().x);
+        int cols = std::max(1, (int)(availW / cell));
+        int col = 0;
+        int shown = 0;
+        const int kMaxThumbs = 160;
+        for (size_t i = 0; i < textureList_.size(); ++i) {
+            const auto& tex = textureList_[i];
+            if (!flt.empty()) {
+                std::string low = tex.name;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+                if (low.find(flt) == std::string::npos) continue;
+            }
+            if (shown >= kMaxThumbs) {
+                ImGui::TextDisabled("Showing first %d matches - refine the filter for more.", kMaxThumbs);
+                break;
+            }
+            ImGui::PushID((int)i);
+            GLuint gl = GetTextureGL(tex.name);
+            ImVec2 thumbSize(64.f, 64.f);
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            bool clicked = false;
+            if (gl != 0) {
+                clicked = ImGui::ImageButton("##tex", (ImTextureID)(intptr_t)gl, thumbSize);
+            } else {
+                clicked = ImGui::Button("no tex", thumbSize);
+            }
+            if (selectedTexture_ == tex.name) {
+                ImGui::GetWindowDrawList()->AddRect(ImVec2(p.x - 2, p.y - 2),
+                                                    ImVec2(p.x + thumbSize.x + 2, p.y + thumbSize.y + 2),
+                                                    IM_COL32(255, 170, 40, 255), 0.f, 0, 2.f);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tex.name.c_str());
+            if (clicked) selectedTexture_ = tex.name;
+            ImGui::PopID();
+
+            // Short label below the thumbnail
+            std::string shortName = tex.name;
+            size_t slash = shortName.rfind('/');
+            if (slash != std::string::npos) shortName = shortName.substr(slash + 1);
+            if (shortName.size() > 10) shortName = shortName.substr(0, 9) + ".";
+            ImVec2 lp = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + 1.f, p.y + thumbSize.y + 3.f),
+                                                IM_COL32(200, 200, 200, 255), shortName.c_str());
+
+            if (++col < cols) {
+                ImGui::SameLine(0.f, 14.f);
+            } else {
+                col = 0;
+                ImGui::Dummy(ImVec2(0.f, 14.f));
+            }
+            ++shown;
+        }
+    }
+    ImGui::EndChild();
     ImGui::EndChild();
 
     ImGui::End();
 }
 
-void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
+uint32_t App::AddEntity(const glm::vec3& origin, const std::string& className) {
     PlacedEntity ent;
     ent.id = nextBrushId_++;  // reuse id space
     ent.className = className;
@@ -492,12 +1344,13 @@ void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
     selection_.Clear();
     selection_.Select(newId);
     selectedEntityId_ = newId;
+    selectedEntityClass_ = className;
 
     // Initialize keyvalues from FGD defaults (SmartEdit-friendly)
     if (const FGDEntity* fgdEnt = FindEntity(fgdDoc_, className)) {
         auto& kvs = entityKeyValues_[newId];
         kvs.emplace_back("classname", className);
-        kvs.emplace_back("targetname", ent.targetname);
+        kvs.emplace_back("targetname", entities_.back().targetname);
         kvs.emplace_back("origin",
             std::to_string((int)origin.x) + " " + std::to_string((int)origin.y) + " " +
             std::to_string((int)origin.z));
@@ -510,6 +1363,33 @@ void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
 
     fprintf(stderr, "Placed entity: %s at (%.1f, %.1f, %.1f)\n",
             className.c_str(), origin.x, origin.y, origin.z);
+    return newId;
+}
+
+void App::RemoveEntity(uint32_t id) {
+    for (auto it = entities_.begin(); it != entities_.end(); ++it) {
+        if (it->id == id) {
+            entities_.erase(it);
+            break;
+        }
+    }
+    entityKeyValues_.erase(id);
+    // Remove links referencing this entity
+    std::vector<IOLink> keep;
+    for (const auto& l : entityIO_.links()) {
+        if (l.srcEntityId != id && l.dstEntityId != id) keep.push_back(l);
+    }
+    entityIO_.Clear();
+    for (const auto& l : keep) entityIO_.AddLink(l);
+    selection_.Deselect(id);
+    for (const auto& e : entities_) {
+        if (selection_.IsSelected(e.id)) selectedEntityId_ = e.id;
+    }
+    if (selectedEntityId_ == id) selectedEntityId_ = 0;
+}
+
+void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
+    (void)AddEntity(origin, className);
 }
 
 void App::RenderEntityLinks(Viewport& vp) {
@@ -667,13 +1547,7 @@ glm::vec3 App::GizmoAxisDir(App::GizmoAxis axis) {
 // Project a world-space point to ImGui display-space pixels using the
 // viewport's view/projection matrices.
 glm::vec2 App::ProjectToScreen(const glm::vec3& world, const Viewport& vp) const {
-    glm::vec4 clip = vp.GetProjMatrix() * vp.GetViewMatrix() * glm::vec4(world, 1.f);
-    if (clip.w == 0.f) return glm::vec2(-1e6f, -1e6f);
-    glm::vec3 ndc = glm::vec3(clip) / clip.w;
-    const ImGuiIO& io = ImGui::GetIO();
-    float x = (ndc.x * 0.5f + 0.5f) * io.DisplaySize.x;
-    float y = (1.f - (ndc.y * 0.5f + 0.5f)) * io.DisplaySize.y;
-    return glm::vec2(x, y);
+    return vp.ProjectLocal(world);
 }
 
 // 2D point-to-segment distance (screen space). Returns true if within threshold,
@@ -693,18 +1567,16 @@ void App::RenderTransformGizmo(Viewport& vp) {
     // Determine gizmo origin: current dragged position if dragging, else target origin
     glm::vec3 origin = gizmo_.origin;
     if (gizmo_.dragging && gizmo_.active != GizmoAxis::None)
-        origin = gizmo_.origin + gizmo_.offset;
+        origin = SnapToGrid(gizmo_.origin + gizmo_.offset);
 
     const float axisLen = 64.f;
-    const int arrowSegs = 8;
-    const float arrowHead = 8.f;
 
-    // Save matrix state, switch to screen-space ortho
+    // Save matrix state, switch to viewport-local pixel space
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    const ImGuiIO& io = ImGui::GetIO();
-    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    ImVec2 cs = vp.contentSize();
+    glOrtho(0.0, cs.x, cs.y, 0.0, -1.0, 1.0);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
@@ -714,14 +1586,18 @@ void App::RenderTransformGizmo(Viewport& vp) {
 
     // Draw axes as screen-space lines
     glm::vec2 sOrigin = ProjectToScreen(origin, vp);
-    bool drewAny = false;
+    if (sOrigin.x < -1e4f || sOrigin.x > 1e4f) {
+        glMatrixMode(GL_PROJECTION); glPopMatrix();
+        glMatrixMode(GL_MODELVIEW); glPopMatrix();
+        return;
+    }
     for (int i = 0; i < 3; ++i) {
         GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
         glm::vec3 dir = GizmoAxisDir(axis);
         glm::vec2 sEnd = ProjectToScreen(origin + dir * axisLen, vp);
-        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) continue; // behind camera
+        if (sEnd.x < -1e4f || sEnd.x > 1e4f) continue;
 
-        glm::vec3 color = (gizmo_.active == axis) ? glm::vec3(1.f) : glm::vec3(0.4f);
+        glm::vec3 color;
         switch (axis) {
             case GizmoAxis::X: color = (gizmo_.active == axis) ? glm::vec3(1.f, 0.6f, 0.f) : glm::vec3(1.f, 0.f, 0.f); break;
             case GizmoAxis::Y: color = (gizmo_.active == axis) ? glm::vec3(0.6f, 1.f, 0.f) : glm::vec3(0.f, 1.f, 0.f); break;
@@ -733,7 +1609,6 @@ void App::RenderTransformGizmo(Viewport& vp) {
         glVertex2f(sOrigin.x, sOrigin.y);
         glVertex2f(sEnd.x, sEnd.y);
         glEnd();
-        drewAny = true;
     }
 
     // Draw origin marker
@@ -750,17 +1625,53 @@ void App::RenderTransformGizmo(Viewport& vp) {
     glPopMatrix();
     glMatrixMode(GL_MODELVIEW);
     glPopMatrix();
-    (void)drewAny;
+}
+
+void App::MoveBrushTo(uint32_t id, const glm::vec3& center) {
+    for (auto& b : brushes_) {
+        if (b.id != id) continue;
+        AABB box = b.ComputeBounds();
+        if (box.IsEmpty()) return;
+        glm::vec3 halfSize = box.Size() * 0.5f;
+        glm::vec3 minP = center - halfSize;
+        glm::vec3 maxP = center + halfSize;
+        std::vector<std::string> oldTex = b.faceTextures;
+        b.planes.clear();
+        b.faceTextures.clear();
+        b.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
+        b.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), maxP.x));
+        b.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
+        b.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), maxP.y));
+        b.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
+        b.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), maxP.z));
+        if (oldTex.size() == 6) b.faceTextures = oldTex;
+        else for (int i = 0; i < 6; ++i) b.faceTextures.push_back(DefaultMaterial());
+        return;
+    }
+}
+
+void App::MoveEntityTo(uint32_t id, const glm::vec3& pos) {
+    for (auto& e : entities_) {
+        if (e.id != id) continue;
+        e.origin = pos;
+        auto& kvs = entityKeyValues_[e.id];
+        bool found = false;
+        std::string val = std::to_string((int)pos.x) + " " + std::to_string((int)pos.y) + " " + std::to_string((int)pos.z);
+        for (auto& kv : kvs) {
+            if (kv.first == "origin") { kv.second = val; found = true; break; }
+        }
+        if (!found && !kvs.empty()) kvs.emplace_back("origin", val);
+        return;
+    }
 }
 
 bool App::UpdateGizmoInteraction() {
-    if (activeTool_ != ToolType::Selection) {
+    if (activeTool_ != ToolType::Selection || placement_.active) {
         gizmo_.dragging = false;
         gizmo_.active = GizmoAxis::None;
         return false;
     }
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantCaptureMouse) return false;
 
     // Determine the single selected target (brush or entity)
     glm::vec3 targetOrigin;
@@ -799,7 +1710,13 @@ bool App::UpdateGizmoInteraction() {
         gizmo_.origin = targetOrigin;
     }
 
-    Viewport* vp = vp3D_.get();
+    Viewport* vp = gizmo_.dragging ? ViewportOfType(gizmo_.view) : HoveredViewport();
+    if (!vp) {
+        if (!gizmo_.dragging) gizmo_.active = GizmoAxis::None;
+        return false;
+    }
+    glm::vec2 localMouse(io.MousePos.x - vp->screenPos().x, io.MousePos.y - vp->screenPos().y);
+
     const float axisLen = 64.f;
     glm::vec3 axes[3] = { {axisLen,0,0}, {0,axisLen,0}, {0,0,axisLen} };
 
@@ -807,13 +1724,15 @@ bool App::UpdateGizmoInteraction() {
 
     // Detect hover over an axis
     GizmoAxis hover = GizmoAxis::None;
-    const float threshold = 14.f;
-    for (int i = 0; i < 3; ++i) {
-        glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
-        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) continue;
-        float t = 0.f;
-        if (ScreenPointToAxisDistance(sOrigin, sEnd, glm::vec2(io.MousePos.x, io.MousePos.y), threshold, t)) {
-            hover = static_cast<GizmoAxis>(i + 1);
+    const float threshold = 12.f;
+    if (!gizmo_.dragging) {
+        for (int i = 0; i < 3; ++i) {
+            glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
+            if (sOrigin.x < -1e4f || sEnd.x < -1e4f) continue;
+            float t = 0.f;
+            if (ScreenPointToAxisDistance(sOrigin, sEnd, localMouse, threshold, t)) {
+                hover = static_cast<GizmoAxis>(i + 1);
+            }
         }
     }
 
@@ -822,51 +1741,53 @@ bool App::UpdateGizmoInteraction() {
         if (!gizmo_.dragging && hover != GizmoAxis::None) {
             gizmo_.dragging = true;
             gizmo_.active = hover;
-            gizmo_.dragStartScreen = glm::vec2(io.MousePos.x, io.MousePos.y);
+            gizmo_.view = vp->type();
+            gizmo_.dragStartScreen = localMouse;
+            gizmo_.origin = targetOrigin;   // pivot is the current position
             gizmo_.offset = glm::vec3(0.f);
         }
     } else {
+        if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
+            // Commit the live-previewed move as a single undoable command.
+            glm::vec3 finalPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
+            if (finalPos != gizmo_.origin) {
+                uint32_t id = gizmo_.targetId;
+                bool brush = gizmo_.isBrush;
+                glm::vec3 oldPos = gizmo_.origin;
+                glm::vec3 newPos = finalPos;
+                auto apply = [this, id, brush](const glm::vec3& p) {
+                    if (brush) MoveBrushTo(id, p); else MoveEntityTo(id, p);
+                };
+                undoStack_.Push(std::make_unique<LambdaCommand<
+                    std::function<void()>,
+                    std::function<void()>>>(
+                    [apply, newPos]() { apply(newPos); },
+                    [apply, oldPos]() { apply(oldPos); },
+                    brush ? "Move Brush" : "Move Entity"));
+            }
+        }
         gizmo_.dragging = false;
         gizmo_.active = GizmoAxis::None;
+        return false;
     }
 
     // Apply translation while dragging
     if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
-        glm::vec2 delta = glm::vec2(io.MousePos.x, io.MousePos.y) - gizmo_.dragStartScreen;
+        glm::vec2 delta = localMouse - gizmo_.dragStartScreen;
         glm::vec3 dir = GizmoAxisDir(gizmo_.active);
         glm::vec2 sEnd = ProjectToScreen(targetOrigin + dir * axisLen, *vp);
-        if (sOrigin.x < -1e5f || sEnd.x < -1e5f) return true;
-        glm::vec2 axisDir2D = glm::normalize(sEnd - sOrigin);
+        if (sOrigin.x < -1e4f || sEnd.x < -1e4f) return true;
+        glm::vec2 axisVec = sEnd - sOrigin;
+        float screenLen = glm::length(axisVec);
+        if (screenLen < 1e-4f) return true;
+        glm::vec2 axisDir2D = axisVec / screenLen;
         float dist = glm::dot(delta, axisDir2D);
-        float screenLen = glm::length(sEnd - sOrigin);
-        float scale = (screenLen > 0.f) ? (axisLen / screenLen) : 1.f;
+        float scale = axisLen / screenLen;
         gizmo_.offset = dir * (dist * scale);
 
-        glm::vec3 curPos = gizmo_.origin + gizmo_.offset;
-        if (isBrush) {
-            for (auto& b : brushes_) {
-                if (b.id == targetId) {
-                    AABB box = b.ComputeBounds();
-                    glm::vec3 halfSize = box.Size() * 0.5f;
-                    glm::vec3 minP = curPos - halfSize;
-                    glm::vec3 maxP = curPos + halfSize;
-                    b.planes.clear();
-                    b.faceTextures.clear();
-                    b.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
-                    b.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), maxP.x));
-                    b.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
-                    b.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), maxP.y));
-                    b.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
-                    b.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), maxP.z));
-                    for (int i = 0; i < 6; ++i) b.faceTextures.push_back("tools/toolstrigger");
-                    break;
-                }
-            }
-        } else {
-            for (auto& e : entities_) {
-                if (e.id == targetId) { e.origin = curPos; break; }
-            }
-        }
+        glm::vec3 curPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
+        if (isBrush) MoveBrushTo(targetId, curPos);
+        else MoveEntityTo(targetId, curPos);
     }
 
     return gizmo_.dragging;
@@ -874,42 +1795,46 @@ bool App::UpdateGizmoInteraction() {
 
 // --- Entity link drag-to-connect (Beginner mode) ---------------------------
 
-// Find the placed entity whose projected origin is closest to mouse screen pos.
-uint32_t App::FindEntityUnderMouse(const glm::vec2& mouse, float threshold) {
+// Find the placed entity whose projected origin is closest to the local mouse
+// position in the currently hovered viewport.
+uint32_t App::FindEntityUnderMouse(const glm::vec2& local, float threshold) {
+    Viewport* hv = HoveredViewport();
+    if (!hv) return 0;
     uint32_t bestId = 0;
     float bestDist = threshold;
     for (const auto& e : entities_) {
-        glm::vec2 s = ProjectToScreen(e.origin, *vp3D_);
-        if (s.x < -1e5f) continue;
-        float d = glm::length(s - mouse);
+        glm::vec2 s = hv->ProjectLocal(e.origin);
+        if (s.x < -1e4f || s.x > 1e4f) continue;
+        float d = glm::length(s - local);
         if (d < bestDist) { bestDist = d; bestId = e.id; }
     }
     return bestId;
 }
 
 bool App::UpdateEntityLinkInteraction() {
-    if (activeTool_ != ToolType::Selection) {
+    if (activeTool_ != ToolType::Selection || placement_.active) {
         linkDragging_ = false;
         linkSourceId_ = 0;
         return false;
     }
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantCaptureMouse) return false;
-
-    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+    Viewport* hv = HoveredViewport();
+    glm::vec2 local(0.f);
+    if (hv) local = glm::vec2(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
 
     if (io.MouseDown[0]) {
-        if (!linkDragging_) {
-            uint32_t src = FindEntityUnderMouse(mouse, 16.f);
+        if (!linkDragging_ && hv) {
+            uint32_t src = FindEntityUnderMouse(local, 14.f);
             if (src != 0) {
                 linkDragging_ = true;
                 linkSourceId_ = src;
-                linkStartScreen_ = mouse;
+                linkStartScreen_ = local;
+                linkView_ = hv->type();
             }
         }
     } else {
         if (linkDragging_) {
-            uint32_t dst = FindEntityUnderMouse(mouse, 16.f);
+            uint32_t dst = hv ? FindEntityUnderMouse(local, 20.f) : 0;
             if (dst != 0 && dst != linkSourceId_) {
                 // Beginner: auto wire common OnTrigger -> Trigger pair
                 IOLink link;
@@ -931,15 +1856,16 @@ bool App::UpdateEntityLinkInteraction() {
 }
 
 void App::RenderEntityLinkDrag(Viewport& vp) {
-    if (!linkDragging_) return;
+    if (!linkDragging_ || vp.type() != linkView_) return;
 
     const ImGuiIO& io = ImGui::GetIO();
-    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+    ImVec2 cs = vp.contentSize();
+    glm::vec2 mouse(io.MousePos.x - vp.screenPos().x, io.MousePos.y - vp.screenPos().y);
 
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    glOrtho(0.0, cs.x, cs.y, 0.0, -1.0, 1.0);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
@@ -964,49 +1890,7 @@ void App::RenderEntityLinkDrag(Viewport& vp) {
 // Unproject a screen-space point to a world-space point on the viewport's
 // orthographic plane. Returns the camera position if the ray is parallel.
 glm::vec3 App::UnprojectToViewportPlane(const glm::vec2& screen, const Viewport& vp) {
-    ViewportSize vs = vp.size();
-    if (vs.width <= 0 || vs.height <= 0) return vp.eye;
-
-    // Screen to NDC
-    float ndcX = (2.0f * screen.x) / (float)vs.width - 1.0f;
-    float ndcY = 1.0f - (2.0f * screen.y) / (float)vs.height;
-
-    // NDC to clip space (z = -1 = near plane)
-    glm::vec4 clip(ndcX, ndcY, -1.0f, 1.0f);
-
-    // Clip to view space
-    glm::mat4 invProj = glm::inverse(vp.GetProjMatrix());
-    glm::vec4 view = invProj * clip;
-    if (view.w == 0.f) return vp.eye;
-    view /= view.w;
-
-    // View to world
-    glm::mat4 invView = glm::inverse(vp.GetViewMatrix());
-    glm::vec4 world = invView * view;
-    if (world.w == 0.f) return vp.eye;
-    world /= world.w;
-
-    // Ray from camera through this point
-    glm::vec3 rayOrigin = vp.eye;
-    glm::vec3 rayDir = glm::normalize(glm::vec3(world) - vp.eye);
-
-    // Intersect ray with viewport's orthographic plane
-    glm::vec3 planeNormal, planePoint;
-    if (vp.type() == Viewport::Type::TopXY) {
-        planeNormal = glm::vec3(0.f, 0.f, 1.f);
-        planePoint = glm::vec3(0.f, 0.f, vp.eye.z);
-    } else if (vp.type() == Viewport::Type::FrontYZ) {
-        planeNormal = glm::vec3(0.f, 1.f, 0.f);
-        planePoint = glm::vec3(0.f, vp.eye.y, 0.f);
-    } else { // SideXZ
-        planeNormal = glm::vec3(1.f, 0.f, 0.f);
-        planePoint = glm::vec3(vp.eye.x, 0.f, 0.f);
-    }
-
-    float denom = glm::dot(planeNormal, rayDir);
-    if (std::abs(denom) < 1e-6f) return rayOrigin;
-    float t = glm::dot(planeNormal, planePoint - rayOrigin) / denom;
-    return rayOrigin + rayDir * t;
+    return MouseToWorldOnPlane(screen, vp);
 }
 
 // Build a clip plane from two 3D points on the viewport plane.
@@ -1094,7 +1978,8 @@ Brush App::ClipBrushByPlane(const Brush& brush, const Plane& clip, bool keepFron
     newBrush.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
     newBrush.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
     newBrush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
-    for (int i = 0; i < 6; ++i) newBrush.faceTextures.push_back("tools/toolstrigger");
+    if (brush.faceTextures.size() == 6) newBrush.faceTextures = brush.faceTextures;
+    else for (int i = 0; i < 6; ++i) newBrush.faceTextures.push_back(DefaultMaterial());
 
     return newBrush;
 }
@@ -1120,6 +2005,11 @@ void App::ApplyClip() {
 
     // Split brush
     Brush kept = ClipBrushByPlane(brushes_[brushIdx], clip, clipTool_.keepFront);
+    if (kept.planes.empty()) {
+        clipTool_.active = false;
+        fprintf(stderr, "Clip discarded entire brush #%u\n", brushId);
+        return;
+    }
 
     // Push undo command
     Brush oldBrush = brushes_[brushIdx];
@@ -1149,53 +2039,34 @@ bool App::UpdateClipToolInteraction() {
         return false;
     }
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantCaptureMouse) return false;
+    Viewport* hv = HoveredViewport();
+    bool leftDown = io.MouseDown[0];
 
-    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
-
-    // Find which 2D viewport the mouse is over
-    Viewport* hovered = nullptr;
-    // Check each 2D viewport (we use vp3D_'s screen position as a proxy;
-    // in a docked layout this is approximate but works for the tool)
-    // For now, use the viewport under the mouse based on ImGui hover
-    // We'll determine the view type from the active docked window.
-    // Simplification: use the last hovered viewport type stored in blockTool_
-
-    if (io.MouseDown[0]) {
+    if (leftDown) {
         if (!clipTool_.active) {
-            // Start drag: unproject mouse to viewport plane
-            // Determine view type from which window is hovered
-            // (Approximation: cycle through 2D views based on mouse Y position)
-            float screenY = mouse.y;
-            float screenH = io.DisplaySize.y;
-            Viewport::Type vt;
-            if (screenY < screenH * 0.5f) vt = Viewport::Type::TopXY;     // top half
-            else vt = Viewport::Type::FrontYZ;                             // bottom half
-
-            clipTool_.viewType = vt;
-            clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpTop_);
-            if (vt == Viewport::Type::FrontYZ)
-                clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpFront_);
-            else if (vt == Viewport::Type::SideXZ)
-                clipTool_.dragStart = UnprojectToViewportPlane(mouse, *vpSide_);
+            if (!hv || hv->type() == Viewport::Type::Perspective3D) return false;
+            glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
+            clipTool_.viewType = hv->type();
+            clipTool_.dragStart = SnapToGrid(UnprojectToViewportPlane(local, *hv));
             clipTool_.dragEnd = clipTool_.dragStart;
             clipTool_.active = true;
         } else {
-            clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpTop_);
-            if (clipTool_.viewType == Viewport::Type::FrontYZ)
-                clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpFront_);
-            else if (clipTool_.viewType == Viewport::Type::SideXZ)
-                clipTool_.dragEnd = UnprojectToViewportPlane(mouse, *vpSide_);
+            Viewport* v = ViewportOfType(clipTool_.viewType);
+            glm::vec2 local(io.MousePos.x - v->screenPos().x, io.MousePos.y - v->screenPos().y);
+            clipTool_.dragEnd = SnapToGrid(UnprojectToViewportPlane(local, *v));
         }
     } else {
-        clipTool_.active = false;
+        if (clipTool_.active) {
+            // Releasing without pressing Enter discards the drag; press Enter to apply.
+            // Keep drag state only while the mouse button is held.
+            // (Enter is handled in ProcessInput; here we keep the last line visible
+            // until Enter/Esc.) For a smooth workflow, auto-apply if line is long enough.
+            float len = glm::length(clipTool_.dragEnd - clipTool_.dragStart);
+            if (len > 4.f && activeTool_ == ToolType::Clip) {
+                // Keep the drag alive for Enter; nothing to do here.
+            }
+        }
     }
-
-    // Toggle keep side with right-click
-    if (io.MouseDown[1] && !clipTool_.active) {
-        // Right-click toggles side (handled on release below)
-    }
-
     return clipTool_.active;
 }
 
@@ -1206,8 +2077,8 @@ void App::RenderClipLine(Viewport& vp) {
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    const ImGuiIO& io = ImGui::GetIO();
-    glOrtho(0.0, io.DisplaySize.x, io.DisplaySize.y, 0.0, -1.0, 1.0);
+    ImVec2 cs = vp.contentSize();
+    glOrtho(0.0, cs.x, cs.y, 0.0, -1.0, 1.0);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
@@ -1218,7 +2089,7 @@ void App::RenderClipLine(Viewport& vp) {
 
     glm::vec2 s1 = ProjectToScreen(clipTool_.dragStart, vp);
     glm::vec2 s2 = ProjectToScreen(clipTool_.dragEnd, vp);
-    if (s1.x > -1e5f && s2.x > -1e5f) {
+    if (s1.x > -1e4f && s2.x > -1e4f) {
         glBegin(GL_LINES);
         glVertex2f(s1.x, s1.y);
         glVertex2f(s2.x, s2.y);
@@ -1259,12 +2130,14 @@ int App::FindVertexUnderMouse(const glm::vec2& mouse, float threshold) {
     AABB box = brush->ComputeBounds();
     if (box.IsEmpty()) return -1;
     auto corners = box.Corners();
+    Viewport* hv = HoveredViewport();
+    if (!hv) return -1;
 
     int bestIdx = -1;
     float bestDist = threshold;
     for (int i = 0; i < 8; ++i) {
-        glm::vec2 s = ProjectToScreen(corners[i], *vp3D_);
-        if (s.x < -1e5f) continue;
+        glm::vec2 s = ProjectToScreen(corners[i], *hv);
+        if (s.x < -1e4f) continue;
         float d = glm::length(s - mouse);
         if (d < bestDist) { bestDist = d; bestIdx = i; }
     }
@@ -1283,12 +2156,12 @@ bool App::UpdateVertexToolInteraction() {
         return false;
     }
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantCaptureMouse) return false;
-
-    glm::vec2 mouse(io.MousePos.x, io.MousePos.y);
+    Viewport* hv = HoveredViewport();
 
     if (io.MouseDown[0]) {
         if (!vertexTool_.dragging) {
+            if (!hv) return false;
+            glm::vec2 mouse(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
             int idx = FindVertexUnderMouse(mouse, 14.f);
             if (idx >= 0) {
                 const auto& sel = selection_.GetSelected();
@@ -1308,19 +2181,48 @@ bool App::UpdateVertexToolInteraction() {
                 vertexTool_.vertexIdx = idx;
                 vertexTool_.dragStart = corners[idx];
                 vertexTool_.dragOffset = glm::vec3(0.f);
+                vertexUndoPushed_ = false;
             }
         } else {
-            Viewport* v = vp3D_.get();
-            float screenY = mouse.y;
-            float screenH = io.DisplaySize.y;
-            if (screenY < screenH * 0.5f) v = vpTop_.get();
-            else v = vpFront_.get();
-
-            glm::vec3 newPos = UnprojectToViewportPlane(mouse, *v);
+            Viewport* v = ViewportOfType(hv ? hv->type() : Viewport::Type::TopXY);
+            glm::vec2 local(io.MousePos.x - v->screenPos().x, io.MousePos.y - v->screenPos().y);
+            glm::vec3 newPos = SnapToGrid(MouseToWorldOnPlane(local, *v));
+            if (v->type() == Viewport::Type::TopXY) {
+                newPos.x = newPos.x;
+                newPos.y = newPos.y;
+                newPos.z = vertexTool_.dragStart.z;
+            } else if (v->type() == Viewport::Type::FrontYZ) {
+                newPos.x = vertexTool_.dragStart.x;
+            } else {
+                newPos.y = vertexTool_.dragStart.y;
+            }
             vertexTool_.dragOffset = newPos - vertexTool_.dragStart;
             ApplyVertexMove();
         }
     } else {
+        if (vertexTool_.dragging && vertexUndoPushed_) {
+            // Push a single undo step for the completed vertex move
+            uint32_t brushId = vertexTool_.brushId;
+            Brush before = vertexUndoBrush_;
+            Brush after;
+            bool found = false;
+            for (auto& b : brushes_) {
+                if (b.id == brushId) { after = b; found = true; break; }
+            }
+            if (found) {
+                undoStack_.Push(std::make_unique<LambdaCommand<
+                    std::function<void()>,
+                    std::function<void()>>>(
+                    [this, brushId, after]() {
+                        for (auto& b : brushes_) if (b.id == brushId) { b = after; break; }
+                    },
+                    [this, brushId, before]() {
+                        for (auto& b : brushes_) if (b.id == brushId) { b = before; break; }
+                    },
+                    "Move Vertex"));
+            }
+            vertexUndoPushed_ = false;
+        }
         vertexTool_.dragging = false;
     }
 
@@ -1341,25 +2243,12 @@ void App::ApplyVertexMove() {
     }
     if (!found) return;
 
-    static bool undoPushed = false;
-    static Brush undoBrush;
-    if (!undoPushed) {
-        undoBrush = brushes_[brushIdx];
-        undoPushed = true;
-        undoStack_.Push(std::make_unique<LambdaCommand<
-            std::function<void()>,
-            std::function<void()>>>(
-            [this, brushIdx]() {
-                brushes_[brushIdx] = undoBrush;
-                undoPushed = false;
-            },
-            [this, brushIdx]() {
-                undoPushed = false;
-            },
-            "Move Vertex"));
-    }
-
     Brush* brush = &brushes_[brushIdx];
+    // Snapshot the brush once at drag start for a single undo step
+    if (!vertexUndoPushed_) {
+        vertexUndoBrush_ = *brush;
+        vertexUndoPushed_ = true;
+    }
     AABB box = brush->ComputeBounds();
     auto corners = box.Corners();
 
@@ -1371,6 +2260,7 @@ void App::ApplyVertexMove() {
 
     glm::vec3 minP = newBox.min;
     glm::vec3 maxP = newBox.max;
+    std::vector<std::string> oldTex = brush->faceTextures;
     brush->planes.clear();
     brush->faceTextures.clear();
     brush->planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
@@ -1379,7 +2269,8 @@ void App::ApplyVertexMove() {
     brush->planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
     brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
     brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
-    for (int i = 0; i < 6; ++i) brush->faceTextures.push_back("tools/toolstrigger");
+    if (oldTex.size() == 6) brush->faceTextures = oldTex;
+    else for (int i = 0; i < 6; ++i) brush->faceTextures.push_back(DefaultMaterial());
 }
 
 void App::RenderVertexPoints(Viewport& vp) {
@@ -1400,39 +2291,366 @@ void App::RenderVertexPoints(Viewport& vp) {
     if (box.IsEmpty()) return;
     auto corners = box.Corners();
 
-    glPointSize(6.f);
+    glPointSize(7.f);
     glBegin(GL_POINTS);
     for (int i = 0; i < 8; ++i) {
-        glm::vec2 s = ProjectToScreen(corners[i], vp);
-        if (s.x < -1e5f) continue;
         if (vertexTool_.dragging && vertexTool_.vertexIdx == i)
-            glColor3f(1.f, 0.f, 0.f);
+            glColor3f(1.f, 0.2f, 0.1f);
         else
-            glColor3f(0.f, 1.f, 0.f);
-        glVertex2f(s.x, s.y);
+            glColor3f(0.2f, 1.f, 0.3f);
+        glVertex3fv(glm::value_ptr(corners[i]));
     }
     glEnd();
     glPointSize(1.f);
 }
 
+// Helper: 12 edges of an axis-aligned box
+static const int kBoxEdges[12][2] = {
+    {0,1},{1,2},{2,3},{3,0},
+    {4,5},{5,6},{6,7},{7,4},
+    {0,4},{1,5},{2,6},{3,7},
+};
+
 void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
+    if (vp.type() == Viewport::Type::Perspective3D) DrawBrush3D(brush, vp);
+    else DrawBrush2D(brush, vp);
+}
+
+void App::DrawBrush2D(Brush& brush, Viewport& vp) {
     AABB box = brush.ComputeBounds();
     if (box.IsEmpty()) return;
-
     auto corners = box.Corners();
-    glLineWidth(1.5f);
+    bool selected = selection_.IsSelected(brush.id);
+
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(selected ? 2.4f : 1.3f);
+    if (selected) glColor3f(1.0f, 0.65f, 0.15f);
+    else glColor3f(0.62f, 0.66f, 0.72f);
     glBegin(GL_LINES);
-    glColor3f(0.6f, 0.6f, 0.6f);
-    int edges[12][2] = {
-        {0,1},{1,2},{2,3},{3,0},
-        {4,5},{5,6},{6,7},{7,4},
-        {0,4},{1,5},{2,6},{3,7},
-    };
-    for (auto& e : edges) {
+    for (auto& e : kBoxEdges) {
         glVertex3fv(glm::value_ptr(corners[e[0]]));
         glVertex3fv(glm::value_ptr(corners[e[1]]));
     }
     glEnd();
+
+    // Small material colour swatch indicator on the brush's top-left corner
+    // (gives quick visual feedback that textures are assigned)
+    if (selected) {
+        glm::vec3 c = box.Center();
+        glPointSize(4.f);
+        glColor3f(1.f, 0.85f, 0.3f);
+        glBegin(GL_POINTS);
+        glVertex3fv(glm::value_ptr(c));
+        glEnd();
+        glPointSize(1.f);
+    }
+}
+
+void App::DrawBrush3D(Brush& brush, Viewport& vp) {
+    AABB box = brush.ComputeBounds();
+    if (box.IsEmpty()) return;
+    glm::vec3 mn = box.min, mx = box.max;
+    bool selected = selection_.IsSelected(brush.id);
+    Viewport::DrawMode mode = vp.drawMode();
+
+    // Face definitions: face index matches plane order (-X, +X, -Y, +Y, -Z, +Z).
+    struct FaceQuad { int fi; glm::vec3 p[4]; };
+    FaceQuad faces[6] = {
+        {0, { {mn.x,mn.y,mn.z}, {mn.x,mn.y,mx.z}, {mn.x,mx.y,mx.z}, {mn.x,mx.y,mn.z} }}, // -X
+        {1, { {mx.x,mn.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mx.y,mx.z}, {mx.x,mn.y,mx.z} }}, // +X
+        {2, { {mn.x,mn.y,mn.z}, {mx.x,mn.y,mn.z}, {mx.x,mn.y,mx.z}, {mn.x,mn.y,mx.z} }}, // -Y
+        {3, { {mx.x,mx.y,mn.z}, {mn.x,mx.y,mn.z}, {mn.x,mx.y,mx.z}, {mx.x,mx.y,mx.z} }}, // +Y
+        {4, { {mn.x,mn.y,mn.z}, {mn.x,mx.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mn.y,mn.z} }}, // -Z
+        {5, { {mn.x,mn.y,mx.z}, {mx.x,mn.y,mx.z}, {mx.x,mx.y,mx.z}, {mn.x,mx.y,mx.z} }}, // +Z
+    };
+    static const float shade[6] = { 0.72f, 0.82f, 0.68f, 0.78f, 0.42f, 1.0f };
+
+    if (mode != Viewport::DrawMode::Wireframe) {
+        glDisable(0x0B44 /*GL_CULL_FACE*/);
+        glEnable(GL_DEPTH_TEST);
+        for (const auto& f : faces) {
+            std::string texName = (f.fi < (int)brush.faceTextures.size()) ? brush.faceTextures[f.fi] : std::string();
+            GLuint glTex = texName.empty() ? 0u : GetTextureGL(texName);
+            float s = shade[f.fi];
+            if (mode == Viewport::DrawMode::Textured && glTex != 0) {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D, glTex);
+                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+                glColor3f(s, s, s);
+            } else {
+                glDisable(GL_TEXTURE_2D);
+                if (mode == Viewport::DrawMode::Textured) {
+                    // Missing texture: neutral grey fallback
+                    glColor3f(0.52f * s, 0.54f * s, 0.58f * s);
+                } else {
+                    glColor3f(0.58f * s, 0.62f * s, 0.70f * s);
+                }
+            }
+            glBegin(GL_QUADS);
+            for (int v = 0; v < 4; ++v) {
+                const glm::vec3& p = f.p[v];
+                if (mode == Viewport::DrawMode::Textured && glTex != 0) {
+                    float u, vv;
+                    if (f.fi <= 1) { u = p.y / 64.f; vv = p.z / 64.f; }
+                    else if (f.fi <= 3) { u = p.x / 64.f; vv = p.z / 64.f; }
+                    else { u = p.x / 64.f; vv = p.y / 64.f; }
+                    glTexCoord2f(u, vv);
+                }
+                glVertex3f(p.x, p.y, p.z);
+            }
+            glEnd();
+        }
+        glDisable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    // Edges: always in wireframe mode; in textured/shaded mode only for selected brushes
+    if (mode == Viewport::DrawMode::Wireframe || selected) {
+        auto corners = box.Corners();
+        bool wireOnly = (mode == Viewport::DrawMode::Wireframe);
+        if (wireOnly) glDisable(GL_DEPTH_TEST);
+        glLineWidth(selected ? 2.4f : 1.2f);
+        if (selected) glColor3f(1.0f, 0.65f, 0.15f);
+        else if (wireOnly) glColor3f(0.75f, 0.80f, 0.88f);
+        else glColor3f(0.15f, 0.15f, 0.15f);
+        glBegin(GL_LINES);
+        for (auto& e : kBoxEdges) {
+            glVertex3fv(glm::value_ptr(corners[e[0]]));
+            glVertex3fv(glm::value_ptr(corners[e[1]]));
+        }
+        glEnd();
+    }
+}
+
+void App::DrawEntity(Viewport& vp, const PlacedEntity& ent) {
+    bool selected = selection_.IsSelected(ent.id);
+    glm::vec3 o = ent.origin;
+    glm::vec3 ext(16.f);
+    if (ent.className == "trigger_catapult") ext = glm::vec3(32.f, 32.f, 3.f);
+    else if (ent.className.find("door") != std::string::npos) ext = glm::vec3(32.f, 6.f, 48.f);
+    else if (ent.className == "prop_floor_button") ext = glm::vec3(24.f, 24.f, 4.f);
+    else if (ent.className == "prop_button") ext = glm::vec3(10.f, 10.f, 8.f);
+    else if (ent.className.find("funnel") != std::string::npos) ext = glm::vec3(24.f, 24.f, 24.f);
+    else if (ent.className.find("light_bridge") != std::string::npos) ext = glm::vec3(32.f, 8.f, 12.f);
+    else if (ent.className.find("laser") != std::string::npos) ext = glm::vec3(12.f, 12.f, 12.f);
+
+    AABB box;
+    box.AddPoint(o - ext);
+    box.AddPoint(o + ext);
+    auto corners = box.Corners();
+
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(selected ? 2.2f : 1.5f);
+    if (selected) glColor3f(1.0f, 0.42f, 0.25f);
+    else glColor3f(0.28f, 0.84f, 0.94f);
+    glBegin(GL_LINES);
+    for (auto& e : kBoxEdges) {
+        glVertex3fv(glm::value_ptr(corners[e[0]]));
+        glVertex3fv(glm::value_ptr(corners[e[1]]));
+    }
+    glEnd();
+
+    glPointSize(6.f);
+    glColor3f(selected ? 1.0f : 0.95f, selected ? 0.8f : 0.85f, 0.3f);
+    glBegin(GL_POINTS);
+    glVertex3fv(glm::value_ptr(o));
+    glEnd();
+    glPointSize(1.f);
+}
+
+void App::RenderPlacementGhost(Viewport& vp) {
+    if (!placement_.active || !hasPlacementPos_) return;
+    glm::vec3 p = placementPos_;
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(2.0f);
+    glColor4f(0.25f, 1.0f, 0.9f, 0.9f);
+
+    if (placement_.kind == PlacementKind::Entity) {
+        AABB box;
+        box.AddPoint(p - glm::vec3(16.f));
+        box.AddPoint(p + glm::vec3(16.f));
+        auto corners = box.Corners();
+        glBegin(GL_LINES);
+        for (auto& e : kBoxEdges) {
+            glVertex3fv(glm::value_ptr(corners[e[0]]));
+            glVertex3fv(glm::value_ptr(corners[e[1]]));
+        }
+        // Crosshair at origin
+        glVertex3f(p.x - 24.f, p.y, p.z); glVertex3f(p.x + 24.f, p.y, p.z);
+        glVertex3f(p.x, p.y - 24.f, p.z); glVertex3f(p.x, p.y + 24.f, p.z);
+        glVertex3f(p.x, p.y, p.z - 24.f); glVertex3f(p.x, p.y, p.z + 24.f);
+        glEnd();
+        return;
+    }
+
+    glm::vec3 minP, maxP;
+    if (placement_.kind == PlacementKind::BrushCube) {
+        float hsz = 32.f;
+        if (placementView_ == Viewport::Type::TopXY || placementView_ == Viewport::Type::Perspective3D) {
+            minP = glm::vec3(p.x - hsz, p.y - hsz, p.z);
+            maxP = glm::vec3(p.x + hsz, p.y + hsz, p.z + 64.f);
+        } else {
+            minP = p - glm::vec3(hsz);
+            maxP = p + glm::vec3(hsz);
+        }
+    } else {
+        if (placementView_ == Viewport::Type::FrontYZ) {
+            minP = glm::vec3(p.x - 8.f, p.y - 64.f, p.z - 64.f);
+            maxP = glm::vec3(p.x + 8.f, p.y + 64.f, p.z + 64.f);
+        } else {
+            minP = glm::vec3(p.x - 64.f, p.y - 8.f, p.z - 64.f);
+            maxP = glm::vec3(p.x + 64.f, p.y + 8.f, p.z + 64.f);
+        }
+        if (placementView_ == Viewport::Type::Perspective3D || placementView_ == Viewport::Type::TopXY) {
+            minP.z = p.z;
+            maxP.z = p.z + 128.f;
+        }
+    }
+
+    AABB box;
+    box.AddPoint(minP);
+    box.AddPoint(maxP);
+    auto corners = box.Corners();
+    glBegin(GL_LINES);
+    for (auto& e : kBoxEdges) {
+        glVertex3fv(glm::value_ptr(corners[e[0]]));
+        glVertex3fv(glm::value_ptr(corners[e[1]]));
+    }
+    glEnd();
+}
+
+void App::RenderScene(Viewport& vp) {
+    bool is3D = (vp.type() == Viewport::Type::Perspective3D);
+
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+
+    for (auto& brush : brushes_) {
+        if (is3D) DrawBrush3D(brush, vp);
+        else DrawBrush2D(brush, vp);
+    }
+
+    for (const auto& ent : entities_) {
+        DrawEntity(vp, ent);
+    }
+
+    glDisable(GL_TEXTURE_2D);
+    RenderEntityLinks(vp);
+    RenderTrajectoryArcs(vp);
+    RenderLaserBeams(vp);
+    RenderFunnelBridgePreviews(vp);
+    RenderCordonBounds(vp);
+    RenderPointfileLeaks(vp);
+
+    // Block tool drag preview (draw in every viewport)
+    if (blockTool_.active) {
+        glm::vec3 a = blockTool_.dragStart;
+        glm::vec3 b = blockTool_.dragEnd;
+        glm::vec3 lo = glm::min(a, b);
+        glm::vec3 hi = glm::max(a, b);
+        if (blockTool_.viewType == Viewport::Type::TopXY) {
+            lo.z = blockTool_.minZ.z; hi.z = blockTool_.maxZ.z;
+        } else if (blockTool_.viewType == Viewport::Type::FrontYZ) {
+            lo.x = blockTool_.minZ.x; hi.x = blockTool_.maxZ.x;
+        } else {
+            lo.y = blockTool_.minZ.y; hi.y = blockTool_.maxZ.y;
+        }
+        AABB box;
+        box.AddPoint(lo);
+        box.AddPoint(hi);
+        auto corners = box.Corners();
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_DEPTH_TEST);
+        glLineWidth(2.0f);
+        glColor3f(0.2f, 1.0f, 0.3f);
+        glBegin(GL_LINES);
+        for (auto& e : kBoxEdges) {
+            glVertex3fv(glm::value_ptr(corners[e[0]]));
+            glVertex3fv(glm::value_ptr(corners[e[1]]));
+        }
+        glEnd();
+    }
+
+    RenderPlacementGhost(vp);
+
+    if (activeTool_ == ToolType::Clip) RenderClipLine(vp);
+    if (activeTool_ == ToolType::Vertex) RenderVertexPoints(vp);
+
+    if (activeTool_ == ToolType::Selection && !placement_.active) {
+        RenderTransformGizmo(vp);
+    }
+    if (linkDragging_) {
+        RenderEntityLinkDrag(vp);
+    }
+
+    // Restore matrices for the viewport before returning to the caller
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glLineWidth(1.f);
+    glPointSize(1.f);
+}
+
+void App::RenderViewportOverlays(Viewport& vpRef) {
+    Viewport* vp = &vpRef;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    {
+        ImVec2 cs = vp->contentSize();
+        if (cs.x < 8.f || cs.y < 8.f) return;
+        ImVec2 sp = vp->screenPos();
+        dl->PushClipRect(sp, ImVec2(sp.x + cs.x, sp.y + cs.y), true);
+
+        // Entity class labels
+        for (const auto& ent : entities_) {
+            glm::vec2 p = vp->ProjectLocal(ent.origin);
+            if (p.x < -200.f || p.x > cs.x + 200.f || p.y < -100.f || p.y > cs.y + 100.f) continue;
+            ImVec2 tp(sp.x + p.x + 12.f, sp.y + p.y - 16.f);
+            if (tp.x < sp.x + 2.f || tp.y < sp.y + 2.f) continue;
+            ImVec2 ts = ImGui::CalcTextSize(ent.className.c_str());
+            dl->AddRectFilled(ImVec2(tp.x - 2.f, tp.y - 1.f),
+                              ImVec2(tp.x + ts.x + 2.f, tp.y + ts.y + 1.f), IM_COL32(15, 15, 15, 180));
+            dl->AddText(tp, selection_.IsSelected(ent.id) ? IM_COL32(255, 180, 90, 255)
+                                                          : IM_COL32(120, 220, 235, 255),
+                        ent.className.c_str());
+        }
+
+        // Selected brush size/material label (first selected brush)
+        if (selection_.Count() > 0) {
+            for (const auto& b : brushes_) {
+                if (!selection_.IsSelected(b.id)) continue;
+                AABB box = b.ComputeBounds();
+                if (box.IsEmpty()) continue;
+                glm::vec2 p = vp->ProjectLocal(box.Center());
+                if (p.x > -100.f && p.x < cs.x + 100.f && p.y > -100.f && p.y < cs.y + 100.f) {
+                    glm::vec3 sz = box.Size();
+                    char buf[160];
+                    const char* mat = (!b.faceTextures.empty() && !b.faceTextures[0].empty())
+                                          ? b.faceTextures[0].c_str() : "";
+                    snprintf(buf, sizeof(buf), "%.0f x %.0f x %.0f  [%s]",
+                             sz.x, sz.y, sz.z, mat);
+                    ImVec2 tp(sp.x + p.x + 12.f, sp.y + p.y + 8.f);
+                    ImVec2 ts = ImGui::CalcTextSize(buf);
+                    dl->AddRectFilled(ImVec2(tp.x - 2.f, tp.y - 1.f),
+                                      ImVec2(tp.x + ts.x + 2.f, tp.y + ts.y + 1.f), IM_COL32(15, 15, 15, 170));
+                    dl->AddText(tp, IM_COL32(255, 190, 100, 255), buf);
+                }
+                break;
+            }
+        }
+
+        // Active placement hint
+        if (placement_.active) {
+            std::string hint = "Placing: " + placement_.label;
+            if (!placement_.entityClass.empty()) hint += " (" + placement_.entityClass + ")";
+            hint += "  |  LMB place, RMB/Esc cancel";
+            dl->AddText(ImVec2(sp.x + 8.f, sp.y + 6.f), IM_COL32(90, 240, 230, 255), hint.c_str());
+        }
+        dl->PopClipRect();
+    }
 }
 
 void App::RenderViewports() {
@@ -1457,104 +2675,62 @@ void App::RenderViewports() {
     ImGui::PopStyleVar(3);
 
     ImGuiID dock_id = ImGui::GetID("MyDockSpace");
+
+    // Build the default docking layout once (2x2 viewports, Tools left, Sidebar right)
+    if (ImGui::DockBuilderGetNode(dock_id) == nullptr) {
+        ImGuiViewport* mv = ImGui::GetMainViewport();
+        ImGui::DockBuilderRemoveNode(dock_id);
+        ImGui::DockBuilderAddNode(dock_id, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(dock_id, mv->WorkSize);
+
+        ImGuiID center = dock_id;
+        ImGuiID leftDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.19f, nullptr, &center);
+        ImGuiID rightDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.27f, nullptr, &center);
+
+        ImGuiID topDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Up, 0.5f, nullptr, &center);
+        ImGuiID topRightDock = ImGui::DockBuilderSplitNode(topDock, ImGuiDir_Right, 0.5f, nullptr, &topDock);
+        ImGuiID botRightDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
+
+        ImGui::DockBuilderDockWindow("Tools", leftDock);
+        ImGui::DockBuilderDockWindow("Sidebar", rightDock);
+        ImGui::DockBuilderDockWindow("3D Perspective", topDock);
+        ImGui::DockBuilderDockWindow("Top X/Y", topRightDock);
+        ImGui::DockBuilderDockWindow("Front Y/Z", center);
+        ImGui::DockBuilderDockWindow("Side X/Z", botRightDock);
+        ImGui::DockBuilderFinish(dock_id);
+    }
+
     ImGui::DockSpace(dock_id, ImVec2(0.f, 0.f), ImGuiDockNodeFlags_PassthruCentralNode);
+
+    // Sync global view toggles into the viewports
+    for (Viewport* vp : { vp3D_.get(), vpTop_.get(), vpFront_.get(), vpSide_.get() }) {
+        vp->showGrid = showGrid_;
+        vp->showAxes = showAxes_;
+        vp->gridSize = (float)std::max(1, gridSnap_);
+        if (showWireframe_) vp->setDrawMode(Viewport::DrawMode::Wireframe);
+        else if (vp->drawMode() == Viewport::DrawMode::Wireframe) vp->setDrawMode(Viewport::DrawMode::Textured);
+    }
+
+    auto drawScene = [this](Viewport& vp) { RenderScene(vp); };
+    auto drawOverlay = [this](Viewport& vp) { RenderViewportOverlays(vp); };
 
     // 3D Perspective - Top Left
     ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
-    vp3D_->RenderUI();
+    vp3D_->RenderUI(drawScene, drawOverlay);
 
     // Top X/Y - Top Right
     ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
-    vpTop_->RenderUI();
+    vpTop_->RenderUI(drawScene, drawOverlay);
 
     // Front Y/Z - Bottom Left
     ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
-    vpFront_->RenderUI();
+    vpFront_->RenderUI(drawScene, drawOverlay);
 
     // Side X/Z - Bottom Right
     ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
-    vpSide_->RenderUI();
+    vpSide_->RenderUI(drawScene, drawOverlay);
 
     ImGui::End();
-
-    // --- Draw world geometry and helpers into each viewport's FBO ---
-    // Note: Viewport::RenderUI already bound/drew its own content into its FBO
-    // and then restored the default framebuffer. To overlay brushes/entities,
-    // we'd need to rebind each FBO. For simplicity in this milestone, the
-    // viewport FBO content shows the base grid/axes; brush/entity overlays are
-    // drawn directly into the default framebuffer below (visible in the docked
-    // windows because they share the same GL context).
-
-    // Draw brushes into all viewports (using last-bound viewport state)
-    for (auto& brush : brushes_) {
-        RenderBrushInViewport(brush, *vp3D_);
-        RenderBrushInViewport(brush, *vpTop_);
-        RenderBrushInViewport(brush, *vpFront_);
-        RenderBrushInViewport(brush, *vpSide_);
-    }
-
-    // Draw entities
-    glPointSize(6.f);
-    glBegin(GL_POINTS);
-    glColor3f(1.0f, 0.2f, 0.2f);
-    for (const auto& ent : entities_) {
-        glVertex3f(ent.origin.x, ent.origin.y, ent.origin.z);
-    }
-    glEnd();
-
-    // Entity links
-    RenderEntityLinks(*vp3D_);
-    RenderEntityLinks(*vpTop_);
-    RenderEntityLinks(*vpFront_);
-    RenderEntityLinks(*vpSide_);
-
-    // Helpers
-    RenderTrajectoryArcs(*vp3D_);
-    RenderLaserBeams(*vp3D_);
-    RenderFunnelBridgePreviews(*vp3D_);
-    RenderCordonBounds(*vp3D_);
-    RenderPointfileLeaks(*vp3D_);
-    RenderPointfileLeaks(*vpTop_);
-    RenderPointfileLeaks(*vpFront_);
-    RenderPointfileLeaks(*vpSide_);
-
-    // Transform gizmo (Selection tool) — rendered into the 3D viewport
-    if (activeTool_ == ToolType::Selection) {
-        RenderTransformGizmo(*vp3D_);
-    }
-
-    // Entity link drag-to-connect preview (screen-space temp line)
-    if (activeTool_ == ToolType::Selection) {
-        RenderEntityLinkDrag(*vp3D_);
-    }
-
-    // Clip tool preview — rendered in the active 2D viewport
-    if (activeTool_ == ToolType::Clip) {
-        RenderClipLine(*vp3D_);
-        RenderClipLine(*vpTop_);
-        RenderClipLine(*vpFront_);
-        RenderClipLine(*vpSide_);
-    }
-
-    // Vertex manipulation preview — rendered in all viewports
-    if (activeTool_ == ToolType::Vertex) {
-        RenderVertexPoints(*vp3D_);
-        RenderVertexPoints(*vpTop_);
-        RenderVertexPoints(*vpFront_);
-        RenderVertexPoints(*vpSide_);
-    }
-
-    // Block tool drag feedback
-    if (activeTool_ == ToolType::Block && blockTool_.active) {
-        glLineWidth(2.f);
-        glColor3f(0.f, 0.8f, 0.f);
-        glBegin(GL_LINE_LOOP);
-        glVertex3f(blockTool_.dragStart.x, blockTool_.dragStart.y, 0.f);
-        glVertex3f(blockTool_.dragEnd.x, blockTool_.dragStart.y, 0.f);
-        glVertex3f(blockTool_.dragEnd.x, blockTool_.dragEnd.y, 0.f);
-        glVertex3f(blockTool_.dragStart.x, blockTool_.dragEnd.y, 0.f);
-        glEnd();
-    }
 }
 
 void App::RenderCompileDialog() {
@@ -1694,8 +2870,13 @@ void App::RenderRightSidebar() {
     }
 
     ImGui::Spacing();
-    ImGui::Text("Selection: %zu brush(es), %zu entity(ies)",
-                selection_.Count(), entities_.size());
+    size_t selBrushes = 0, selEnts = 0;
+    for (uint32_t id : selection_.GetSelected()) {
+        bool isBrush = false;
+        for (const auto& b : brushes_) { if (b.id == id) { isBrush = true; break; } }
+        if (isBrush) selBrushes++; else selEnts++;
+    }
+    ImGui::Text("Selection: %zu brush(es), %zu entity(ies)", selBrushes, selEnts);
     ImGui::Text("Brushes: %zu", brushes_.size());
     ImGui::Text("I/O Links: %zu", entityIO_.links().size());
     ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
@@ -1807,16 +2988,40 @@ void App::RenderStatusBar() {
     ImGui::Begin("StatusBar", nullptr, flags);
     const char* modeName = (editorMode_ == EditorMode::Beginner) ? "BEGINNER" : "ADVANCED";
     const char* toolName = "";
-    switch (activeTool_) {
-        case ToolType::Selection: toolName = "Selection"; break;
-        case ToolType::Block: toolName = "Block Tool"; break;
-        case ToolType::Clip: toolName = "Clipping Tool"; break;
-        case ToolType::Vertex: toolName = "Vertex Tool"; break;
-        default: toolName = "Entity Tool"; break;
+    if (placement_.active) {
+        toolName = placement_.label.c_str();
+    } else {
+        switch (activeTool_) {
+            case ToolType::Selection: toolName = "Selection"; break;
+            case ToolType::Block: toolName = "Block Tool"; break;
+            case ToolType::Clip: toolName = "Clipping Tool"; break;
+            case ToolType::Vertex: toolName = "Vertex Tool"; break;
+            case ToolType::Entity: toolName = "Entity Tool"; break;
+            default: toolName = "Selection"; break;
+        }
     }
-    ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.f),
-                       "Mode: %s   |   Tool: %s   |   Brushes: %zu   |   Entities: %zu   |   FPS: %.1f",
-                       modeName, toolName, brushes_.size(), entities_.size(), ImGui::GetIO().Framerate);
+    const char* vpName = "";
+    if (Viewport* hv = HoveredViewport()) {
+        switch (hv->type()) {
+            case Viewport::Type::Perspective3D: vpName = "3D"; break;
+            case Viewport::Type::TopXY: vpName = "Top X/Y"; break;
+            case Viewport::Type::FrontYZ: vpName = "Front Y/Z"; break;
+            case Viewport::Type::SideXZ: vpName = "Side X/Z"; break;
+        }
+    }
+    if (placement_.active) {
+        ImGui::TextColored(ImVec4(0.4f, 0.95f, 0.95f, 1.f),
+                           "Mode: %s   |   Placing: %s%s%s   |   Snap: %d   |   Brushes: %zu   |   Entities: %zu   |   FPS: %.1f",
+                           modeName, toolName,
+                           placement_.entityClass.empty() ? "" : " -> ",
+                           placement_.entityClass.empty() ? "" : placement_.entityClass.c_str(),
+                           gridSnap_, brushes_.size(), entities_.size(), ImGui::GetIO().Framerate);
+    } else {
+        ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.f),
+                           "Mode: %s   |   Tool: %s   |   Snap: %d   |   View: %s   |   Brushes: %zu   |   Entities: %zu   |   Selected: %zu   |   FPS: %.1f",
+                           modeName, toolName, gridSnap_, vpName[0] ? vpName : "-",
+                           brushes_.size(), entities_.size(), selection_.Count(), ImGui::GetIO().Framerate);
+    }
     ImGui::End();
     ImGui::PopStyleVar(3);
 }
@@ -1866,45 +3071,88 @@ void App::ShowSaveDialog() {
 #endif
 }
 
-void App::CommitBlockBrush() {
-    if (!blockTool_.active) return;
+void App::CreateBoxBrush(const glm::vec3& minPIn, const glm::vec3& maxPIn, const std::string& material) {
+    glm::vec3 minP = glm::min(minPIn, maxPIn);
+    glm::vec3 maxP = glm::max(minPIn, maxPIn);
+    if (glm::any(glm::lessThanEqual(maxP - minP, glm::vec3(0.01f)))) return;
 
-    glm::vec3 minP = glm::min(blockTool_.dragStart, blockTool_.dragEnd);
-    glm::vec3 maxP = glm::max(blockTool_.dragStart, blockTool_.dragEnd);
+    auto brush = std::make_shared<Brush>(nextBrushId_++);
+    brush->planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
+    brush->planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f),  maxP.x));
+    brush->planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
+    brush->planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
+    std::string mat = material.empty() ? DefaultMaterial() : material;
+    for (int i = 0; i < 6; ++i) brush->faceTextures.push_back(mat);
 
-    if (glm::all(glm::epsilonEqual(minP, maxP, 0.01f))) {
-        blockTool_.active = false;
-        return;
-    }
-
-    Brush brush(nextBrushId_++);
-    brush.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
-    brush.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f),  maxP.x));
-    brush.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
-    brush.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f),  maxP.y));
-    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
-    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f),  maxP.z));
-
-    for (int i = 0; i < 6; ++i) brush.faceTextures.push_back("tools/toolstrigger");
-
-    auto brushCopy = brush;
+    uint32_t brushId = brush->id;
     undoStack_.Push(std::make_unique<LambdaCommand<
         std::function<void()>,
         std::function<void()>>>(
-        [this, brush = std::move(brush)]() mutable {
-            brushes_.push_back(std::move(brush));
+        [this, brush]() {
+            brushes_.push_back(*brush);
             selection_.Clear();
-            selection_.Select(brushes_.back().id);
+            selection_.Select(brush->id);
         },
-        [this, brushId = brushCopy.id]() {
+        [this, brushId]() {
             for (auto it = brushes_.begin(); it != brushes_.end(); ++it) {
                 if (it->id == brushId) { brushes_.erase(it); break; }
             }
-            selection_.Clear();
+            selection_.Deselect(brushId);
         },
-        "Create Block Brush"));
+        "Create Brush"));
+}
 
+void App::CommitBlockBrush() {
+    if (!blockTool_.active) return;
+
+    glm::vec3 lo = glm::min(blockTool_.dragStart, blockTool_.dragEnd);
+    glm::vec3 hi = glm::max(blockTool_.dragStart, blockTool_.dragEnd);
+    if (blockTool_.viewType == Viewport::Type::TopXY) {
+        lo.z = blockTool_.minZ.z;
+        hi.z = blockTool_.maxZ.z;
+    } else if (blockTool_.viewType == Viewport::Type::FrontYZ) {
+        lo.x = blockTool_.minZ.x;
+        hi.x = blockTool_.maxZ.x;
+    } else {
+        lo.y = blockTool_.minZ.y;
+        hi.y = blockTool_.maxZ.y;
+    }
     blockTool_.active = false;
+    if (glm::any(glm::lessThanEqual(hi - lo, glm::vec3(0.01f)))) return;
+
+    CreateBoxBrush(lo, hi, DefaultMaterial());
+    fprintf(stderr, "Created brush: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) mat=%s\n",
+            lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, DefaultMaterial().c_str());
+}
+
+static bool ParsePlaneTriple(const std::string& s, glm::vec3& p1, glm::vec3& p2, glm::vec3& p3) {
+    float v[9];
+    int count = 0;
+    const char* c = s.c_str();
+    while (*c && count < 9) {
+        if (*c == '(') {
+            ++c;
+            for (int k = 0; k < 3 && count < 9; ++k) {
+                while (*c == ' ' || *c == '\t') ++c;
+                char* end = nullptr;
+                float val = std::strtof(c, &end);
+                if (end == c) break;
+                v[count++] = val;
+                c = end;
+            }
+            while (*c && *c != ')') ++c;
+            if (*c == ')') ++c;
+        } else {
+            ++c;
+        }
+    }
+    if (count < 9) return false;
+    p1 = glm::vec3(v[0], v[1], v[2]);
+    p2 = glm::vec3(v[3], v[4], v[5]);
+    p3 = glm::vec3(v[6], v[7], v[8]);
+    return true;
 }
 
 bool App::LoadVMF(const std::filesystem::path& path) {
@@ -1915,31 +3163,91 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     entities_.clear();
     entityIO_.Clear();
     selection_.Clear();
-    nextBrushId_ = 1;
+    entityKeyValues_.clear();
+    selectedEntityId_ = 0;
+    undoStack_.Clear();
+    CancelPlacement();
+    uint32_t maxId = 0;
 
     const KVElement* world = nullptr;
     for (const auto& elem : doc.root) {
         if (elem.key == "world") { world = &elem; break; }
     }
-    if (!world) return true;
+    if (!world) {
+        nextBrushId_ = 1;
+        return true;
+    }
 
-    uint32_t id = 1;
+    uint32_t nextId = 1;
     for (const auto& solid : FindChildren(*world, "solid")) {
-        Brush brush(id++);
+        Brush brush(nextId);
+        std::vector<Plane> planes;
+        std::vector<std::string> mats;
         for (const auto& side : FindChildren(*solid, "side")) {
-            brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), 0.f));
-            brush.faceTextures.push_back("tools/toolstrigger");
+            std::string planeStr = side->value;
+            if (const KVElement* pe = FindChild(*side, "plane")) {
+                if (!pe->value.empty()) planeStr = pe->value;
+            }
+            glm::vec3 a, b, c;
+            if (!ParsePlaneTriple(planeStr, a, b, c)) continue;
+            glm::vec3 n = glm::cross(b - a, c - a);
+            if (glm::length(n) < 1e-8f) continue;
+            n = glm::normalize(n);
+            float d = glm::dot(n, a);
+            planes.push_back(Plane(n, d));
+            std::string mat = "tools/toolstrigger";
+            if (const KVElement* me = FindChild(*side, "material")) {
+                if (!me->value.empty()) mat = me->value;
+            }
+            mats.push_back(mat);
         }
-        if (!brush.planes.empty()) {
-            brush.id = id - 1;
-            brushes_.push_back(std::move(brush));
+        if (planes.size() < 4) continue;
+        brush.planes = planes;
+        brush.faceTextures = mats;
+        if (brush.ComputeBounds().IsEmpty()) {
+            // Try flipping all planes (VMF winding conventions vary)
+            for (auto& pl : brush.planes) {
+                pl.normal = -pl.normal;
+                pl.dist = -pl.dist;
+            }
+            if (brush.ComputeBounds().IsEmpty()) continue;
         }
+        brushes_.push_back(std::move(brush));
+        nextId++;
     }
 
-    for (const auto& ent : FindChildren(*world, "entity")) {
-        (void)ent;
+    for (const auto& entElem : FindChildren(*world, "entity")) {
+        PlacedEntity ent;
+        ent.id = nextId++;
+        std::string originStr;
+        bool hasOrigin = false;
+        auto& kvs = entityKeyValues_[ent.id];
+        for (const auto& kv : entElem->children) {
+            kvs.emplace_back(kv.key, kv.value);
+            if (kv.key == "classname") ent.className = kv.value;
+            else if (kv.key == "targetname") ent.targetname = kv.value;
+            else if (kv.key == "origin") { originStr = kv.value; hasOrigin = true; }
+            else if (kv.key == "id") {
+                uint32_t givenId = (uint32_t)std::strtoul(kv.value.c_str(), nullptr, 10);
+                if (givenId > 0) { /* keep our sequential id to avoid collisions */ }
+            }
+        }
+        if (ent.className.empty()) continue;
+        if (hasOrigin) {
+            std::sscanf(originStr.c_str(), "%f %f %f", &ent.origin.x, &ent.origin.y, &ent.origin.z);
+        }
+        // Keep stored id in sync with the entity's actual id
+        for (auto& kv : kvs) {
+            if (kv.first == "id") { kv.second = std::to_string(ent.id); break; }
+        }
+        entities_.push_back(std::move(ent));
     }
 
+    nextBrushId_ = nextId;
+    maxId = nextId;
+    (void)maxId;
+    fprintf(stderr, "Loaded VMF: %zu brushes, %zu entities from %s\n",
+            brushes_.size(), entities_.size(), path.string().c_str());
     return true;
 }
 
@@ -1958,30 +3266,47 @@ bool App::SaveVMF(const std::filesystem::path& path) {
 
         AABB box = brush.ComputeBounds();
         if (box.IsEmpty()) continue;
+        glm::vec3 mn = box.min, mx = box.max;
 
-        struct SideDef { glm::vec3 p1, p2, p3; std::string tex; };
-        SideDef sides[6] = {
-            { {box.min.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.max.y, box.min.z}, "tools/toolstrigger" },
-            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.min.y, box.max.z}, "tools/toolstrigger" },
-            { {box.min.x, box.min.y, box.min.z}, {box.min.x, box.max.y, box.min.z}, {box.min.x, box.max.y, box.max.z}, "tools/toolstrigger" },
-            { {box.max.x, box.max.y, box.min.z}, {box.max.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.max.z}, "tools/toolstrigger" },
-            { {box.min.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.min.z}, "tools/toolstrigger" },
-            { {box.max.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.max.z}, {box.min.x, box.max.y, box.min.z}, "tools/toolstrigger" },
+        // Quad corners in CCW order viewed from outside (matches DrawBrush3D).
+        // VMF plane points are clockwise viewed from outside, so write (p0, p2, p1).
+        struct FaceDef { int fi; glm::vec3 p[4]; };
+        FaceDef faces[6] = {
+            {0, { {mn.x,mn.y,mn.z}, {mn.x,mn.y,mx.z}, {mn.x,mx.y,mx.z}, {mn.x,mx.y,mn.z} }}, // -X
+            {1, { {mx.x,mn.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mx.y,mx.z}, {mx.x,mn.y,mx.z} }}, // +X
+            {2, { {mn.x,mn.y,mn.z}, {mx.x,mn.y,mn.z}, {mx.x,mn.y,mx.z}, {mn.x,mn.y,mx.z} }}, // -Y
+            {3, { {mx.x,mx.y,mn.z}, {mn.x,mx.y,mn.z}, {mn.x,mx.y,mx.z}, {mx.x,mx.y,mx.z} }}, // +Y
+            {4, { {mn.x,mn.y,mn.z}, {mn.x,mx.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mn.y,mn.z} }}, // -Z
+            {5, { {mn.x,mn.y,mx.z}, {mx.x,mn.y,mx.z}, {mx.x,mx.y,mx.z}, {mn.x,mx.y,mx.z} }}, // +Z
+        };
+
+        auto planeTriple = [](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
+                     a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+            return std::string(buf);
         };
 
         int sideIdx = 0;
-        for (const auto& sd : sides) {
-            char planeBuf[256];
-            snprintf(planeBuf, sizeof(planeBuf), "(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
-                     sd.p1.x, sd.p1.y, sd.p1.z,
-                     sd.p2.x, sd.p2.y, sd.p2.z,
-                     sd.p3.x, sd.p3.y, sd.p3.z);
+        for (const auto& f : faces) {
+            std::string planeBuf = planeTriple(f.p[0], f.p[2], f.p[1]);
+            std::string material = (f.fi < (int)brush.faceTextures.size() && !brush.faceTextures[f.fi].empty())
+                                       ? brush.faceTextures[f.fi] : DefaultMaterial();
             KVElement side("side", planeBuf);
             side.children.emplace_back("id", std::to_string(sideIdx++));
             side.children.emplace_back("plane", planeBuf);
-            side.children.emplace_back("material", sd.tex);
-            side.children.emplace_back("uaxis", "[1 0 0 0]");
-            side.children.emplace_back("vaxis", "[0 1 0 0]");
+            side.children.emplace_back("material", material);
+            // Tangent axes matching our face orientation
+            if (f.fi <= 1) {
+                side.children.emplace_back("uaxis", "[0 1 0 0] 0.25");
+                side.children.emplace_back("vaxis", "[0 0 1 0] 0.25");
+            } else if (f.fi <= 3) {
+                side.children.emplace_back("uaxis", "[1 0 0 0] 0.25");
+                side.children.emplace_back("vaxis", "[0 0 1 0] 0.25");
+            } else {
+                side.children.emplace_back("uaxis", "[1 0 0 0] 0.25");
+                side.children.emplace_back("vaxis", "[0 1 0 0] 0.25");
+            }
             side.children.emplace_back("rotation", "0");
             side.children.emplace_back("lightmapscale", "16");
             side.children.emplace_back("smoothing", "0");
@@ -1994,14 +3319,59 @@ bool App::SaveVMF(const std::filesystem::path& path) {
     // Save entities
     for (const auto& ent : entities_) {
         KVElement entElem("entity", "");
-        entElem.children.emplace_back("id", std::to_string(ent.id));
-        entElem.children.emplace_back("classname", ent.className);
-        entElem.children.emplace_back("targetname", ent.targetname);
+        std::set<std::string> written;
+        auto writeKv = [&](const std::string& k, const std::string& v) {
+            entElem.children.emplace_back(k, v);
+            written.insert(k);
+        };
+        writeKv("id", std::to_string(ent.id));
+        writeKv("classname", ent.className);
+        if (!ent.targetname.empty()) writeKv("targetname", ent.targetname);
         char originBuf[128];
         snprintf(originBuf, sizeof(originBuf), "%.2f %.2f %.2f",
                  ent.origin.x, ent.origin.y, ent.origin.z);
-        entElem.children.emplace_back("origin", originBuf);
+        writeKv("origin", originBuf);
+
+        auto it = entityKeyValues_.find(ent.id);
+        if (it != entityKeyValues_.end()) {
+            for (const auto& kv : it->second) {
+                if (kv.first.empty() || written.count(kv.first)) continue;
+                if (kv.first == "id" || kv.first == "classname" || kv.first == "targetname" || kv.first == "origin") continue;
+                writeKv(kv.first, kv.second);
+            }
+        }
         worldElem.children.push_back(std::move(entElem));
+    }
+
+    // Also persist entity I/O links
+    for (const auto& link : entityIO_.links()) {
+        KVElement conn("connections", "");
+        // Find entity targetnames
+        std::string srcName, dstName;
+        for (const auto& e : entities_) {
+            if (e.id == link.srcEntityId) srcName = e.targetname;
+            if (e.id == link.dstEntityId) dstName = e.targetname;
+        }
+        if (srcName.empty() || dstName.empty()) continue;
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s,%s,%s,%s,%s,%s",
+                 link.srcOutput.c_str(), dstName.c_str(), link.dstInput.c_str(),
+                 link.srcOutput.c_str(), "", link.dstInput.c_str());
+        // Store output name on the source entity instead (simplified)
+        for (auto& elem : worldElem.children) {
+            if (elem.key != "entity") continue;
+            const KVElement* cn = FindChild(elem, "classname");
+            const KVElement* tn = FindChild(elem, "targetname");
+            if (cn && tn && tn->value == srcName) {
+                char cbuf[256];
+                snprintf(cbuf, sizeof(cbuf), "%s,%s,%s,%.2f,%d",
+                         link.srcOutput.c_str(), dstName.c_str(), link.dstInput.c_str(),
+                         link.delay, link.enabled ? 1 : 0);
+                elem.children.emplace_back("connections", cbuf);
+                break;
+            }
+        }
+        (void)buf;
     }
 
     doc.root.push_back(std::move(worldElem));
@@ -2023,15 +3393,21 @@ void App::Run() {
         RenderRightSidebar();
         RenderStatusBar();
         RenderCompileDialog();
+        RenderTextureApplier();
 
-        // File dialogs
+        // File dialogs.  OpenPopup is only called when the popup is not already
+        // open - calling it every frame would steal keyboard focus from the
+        // path InputText and make typing impossible.
         if (openFileDialog_) {
-            ImGui::OpenPopup("Open File");
+            if (!ImGui::IsPopupOpen("Open File")) ImGui::OpenPopup("Open File");
         }
+        ImGui::SetNextWindowSize(ImVec2(460.f, 0.f), ImGuiCond_Appearing);
         if (ImGui::BeginPopupModal("Open File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::Text("File path:");
-            ImGui::InputText("Path", filePath_, IM_ARRAYSIZE(filePath_));
-            if (ImGui::Button("Open")) {
+            ImGui::Text("VMF / FGD file path:");
+            ImGui::SetNextItemWidth(430.f);
+            ImGui::InputText("##openpath", filePath_, IM_ARRAYSIZE(filePath_));
+            bool enter = ImGui::IsWindowAppearing() == false && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+            if (ImGui::Button("Open", ImVec2(100, 0)) || enter) {
                 std::string p = filePath_;
                 size_t dot = p.rfind('.');
                 if (dot != std::string::npos) {
@@ -2046,19 +3422,30 @@ void App::Run() {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
-            if (ImGui::Button("Cancel")) { openFileDialog_ = false; ImGui::CloseCurrentPopup(); }
+            if (ImGui::Button("Cancel", ImVec2(100, 0))) { openFileDialog_ = false; ImGui::CloseCurrentPopup(); }
             ImGui::EndPopup();
+        } else {
+            openFileDialog_ = false;
         }
         if (saveFileDialog_) {
-            ImGui::OpenPopup("Save VMF");
+            if (!ImGui::IsPopupOpen("Save VMF")) ImGui::OpenPopup("Save VMF");
         }
+        ImGui::SetNextWindowSize(ImVec2(460.f, 0.f), ImGuiCond_Appearing);
         if (ImGui::BeginPopupModal("Save VMF", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("VMF file path:");
-            ImGui::InputText("Path", filePath_, IM_ARRAYSIZE(filePath_));
-            if (ImGui::Button("Save")) { SaveVMF(filePath_); saveFileDialog_ = false; ImGui::CloseCurrentPopup(); }
+            ImGui::SetNextItemWidth(430.f);
+            ImGui::InputText("##savepath", filePath_, IM_ARRAYSIZE(filePath_));
+            bool enter = ImGui::IsWindowAppearing() == false && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+            if (ImGui::Button("Save", ImVec2(100, 0)) || enter) {
+                SaveVMF(filePath_);
+                saveFileDialog_ = false;
+                ImGui::CloseCurrentPopup();
+            }
             ImGui::SameLine();
-            if (ImGui::Button("Cancel")) { saveFileDialog_ = false; ImGui::CloseCurrentPopup(); }
+            if (ImGui::Button("Cancel", ImVec2(100, 0))) { saveFileDialog_ = false; ImGui::CloseCurrentPopup(); }
             ImGui::EndPopup();
+        } else {
+            saveFileDialog_ = false;
         }
 
         ImGui::Render();

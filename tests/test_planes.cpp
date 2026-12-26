@@ -90,3 +90,54 @@ static bool test_brush_contains() {
            ok ? "PASS" : "FAIL", inside, edge, outside);
     return ok;
 }
+
+static bool test_brush_compute_bounds() {
+    // Brush: -64..+64 on all axes
+    Brush brush(1);
+    brush.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), 64.f));
+    brush.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), 64.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), 64.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), 64.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), 64.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), 64.f));
+
+    AABB box = brush.ComputeBounds();
+    bool ok = !box.IsEmpty() &&
+              glm::all(glm::epsilonEqual(box.min, glm::vec3(-64.f), 0.1f)) &&
+              glm::all(glm::epsilonEqual(box.max, glm::vec3(64.f), 0.1f));
+    printf("  brush_compute_bounds: %s (min=%.1f,%.1f,%.1f max=%.1f,%.1f,%.1f)\n",
+           ok ? "PASS" : "FAIL",
+           box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z);
+    return ok;
+}
+
+static bool test_brush_compute_bounds_empty() {
+    // No planes => empty bounds
+    Brush brush(1);
+    AABB box = brush.ComputeBounds();
+    bool ok = box.IsEmpty();
+    printf("  brush_compute_bounds_empty: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_brush_clip_by_plane() {
+    // Brush: 0..128 on all axes
+    Brush brush(1);
+    brush.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), 0.f));
+    brush.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), 128.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), 0.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), 128.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), 0.f));
+    brush.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), 128.f));
+
+    Brush front, back;
+    bool ok = brush.ClipByPlane(Plane(glm::vec3(1.f, 0.f, 0.f), 64.f), front, back);
+
+    // Front should keep x <= 64 (bounds 0..64), back should keep x >= 64 (bounds 64..128)
+    bool frontOk = !front.planes.empty() && front.planes.size() == 7;
+    bool backOk = !back.planes.empty() && back.planes.size() == 7;
+    printf("  brush_clip_by_plane: %s (front=%zu planes back=%zu planes)\n",
+           (ok && frontOk && backOk) ? "PASS" : "FAIL",
+           front.planes.size(), back.planes.size());
+    return ok && frontOk && backOk;
+}
