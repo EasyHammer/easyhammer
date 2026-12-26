@@ -479,9 +479,12 @@ void App::UpdatePlacementInteraction() {
                 CreateBoxBrush(minP, maxP, mat);
                 fprintf(stderr, "Placed %s brush: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) mat=%s\n",
                         placement_.label.c_str(), minP.x, minP.y, minP.z, maxP.x, maxP.y, maxP.z, mat.c_str());
+                // Hammer-style: keep placement active for rapid building,
+                // but the ghost follows the cursor so the user can place again.
             } else if (placement_.kind == PlacementKind::Entity) {
                 glm::vec3 origin = world;
                 std::string cls = placement_.entityClass;  // may be empty for a "blank" entity
+                if (cls.empty()) cls = "info_player_start";  // blank defaults to player start
                 auto idHolder = std::make_shared<uint32_t>(0);
                 undoStack_.Push(std::make_unique<LambdaCommand<
                     std::function<void()>,
@@ -493,6 +496,7 @@ void App::UpdatePlacementInteraction() {
                         RemoveEntity(*idHolder);
                     },
                     "Place Entity"));
+                CancelPlacement();  // entity placement is one-shot
             }
         }
     } else {
@@ -1061,8 +1065,39 @@ void App::RenderToolPalette() {
         { "Exit Door",    PlacementKind::Entity, {"prop_door_rotating_checkpoint", "prop_door_rotating"} },
         { "Blank",        PlacementKind::Entity, {} },
     };
-    for (const auto& b : buttons) {
+    // Icon colors for each palette tool (Hammer-style colored icons)
+    static const ImVec4 iconColors[] = {
+        ImVec4(0.9f, 0.4f, 0.4f, 1.f),  // Wall - red
+        ImVec4(0.4f, 0.6f, 0.9f, 1.f),  // Cube - blue
+        ImVec4(0.9f, 0.8f, 0.3f, 1.f),  // Button - yellow
+        ImVec4(0.9f, 0.5f, 0.2f, 1.f),  // Faith Plate - orange
+        ImVec4(0.9f, 0.2f, 0.2f, 1.f),  // Laser - red
+        ImVec4(0.2f, 0.8f, 0.9f, 1.f),  // Funnel - cyan
+        ImVec4(0.4f, 0.7f, 0.9f, 1.f),  // Light Bridge - light blue
+        ImVec4(0.4f, 0.9f, 0.4f, 1.f),  // Exit Door - green
+        ImVec4(0.6f, 0.6f, 0.6f, 1.f),  // Blank - grey
+    };
+    for (int i = 0; i < (int)(sizeof(buttons) / sizeof(buttons[0])); ++i) {
+        const auto& b = buttons[i];
         bool active = placement_.active && placement_.label == b.label;
+        ImVec2 cursor = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        // Draw icon square
+        float iconSize = 18.f;
+        ImVec2 iconPos(cursor.x + 6.f, cursor.y + 3.f);
+        dl->AddRectFilled(iconPos, ImVec2(iconPos.x + iconSize, iconPos.y + iconSize),
+                          ImGui::ColorConvertFloat4ToU32(iconColors[i]));
+        dl->AddRect(iconPos, ImVec2(iconPos.x + iconSize, iconPos.y + iconSize),
+                    ImGui::ColorConvertFloat4ToU32(ImVec4(0.3f, 0.3f, 0.3f, 1.f)));
+        // Small symbol inside icon
+        const char* symbols[] = {"W", "C", "B", "F", "L", "N", "R", "D", "?"};
+        ImVec2 ts = ImGui::CalcTextSize(symbols[i]);
+        dl->AddText(ImVec2(iconPos.x + (iconSize - ts.x) * 0.5f, iconPos.y + (iconSize - ts.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 255), symbols[i]);
+        // Offset cursor past the icon
+        ImGui::Dummy(ImVec2(iconSize + 12.f, 0.f));
+        ImGui::SameLine(0.f, 0.f);
+        ImGui::SetCursorScreenPos(ImVec2(cursor.x, cursor.y));
         if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.65f, 1.f));
         if (ImGui::Button(b.label, ImVec2(-1, 24))) {
             if (active) {
@@ -2984,22 +3019,27 @@ void App::RenderViewports() {
     auto drawOverlay = [this](Viewport& vp) { RenderViewportOverlays(vp); };
 
     // Pin windows to their Hammer-style slots every frame so Tools stays left
-    // and Sidebar stays right (like Hammer), even if the user rearranges docks.
-    ImGui::SetNextWindowDockID(dockLeft_, ImGuiCond_Always);
+    // and Sidebar stays right (like Hammer).  Only apply when dock IDs are
+    // valid (non-zero) to avoid ImGui docking asserts/crashes.
+    if (dockLeft_ != 0) {
+        ImGui::SetNextWindowDockID(dockLeft_, ImGuiCond_Always);
+    }
     RenderToolPalette();
-    ImGui::SetNextWindowDockID(dockRight_, ImGuiCond_Always);
+    if (dockRight_ != 0) {
+        ImGui::SetNextWindowDockID(dockRight_, ImGuiCond_Always);
+    }
     RenderRightSidebar();
 
-    ImGui::SetNextWindowDockID(dock3D_, ImGuiCond_FirstUseEver);
+    if (dock3D_ != 0) ImGui::SetNextWindowDockID(dock3D_, ImGuiCond_FirstUseEver);
     vp3D_->RenderUI(drawScene, drawOverlay);
 
-    ImGui::SetNextWindowDockID(dockTop_, ImGuiCond_FirstUseEver);
+    if (dockTop_ != 0) ImGui::SetNextWindowDockID(dockTop_, ImGuiCond_FirstUseEver);
     vpTop_->RenderUI(drawScene, drawOverlay);
 
-    ImGui::SetNextWindowDockID(dockFront_, ImGuiCond_FirstUseEver);
+    if (dockFront_ != 0) ImGui::SetNextWindowDockID(dockFront_, ImGuiCond_FirstUseEver);
     vpFront_->RenderUI(drawScene, drawOverlay);
 
-    ImGui::SetNextWindowDockID(dockSide_, ImGuiCond_FirstUseEver);
+    if (dockSide_ != 0) ImGui::SetNextWindowDockID(dockSide_, ImGuiCond_FirstUseEver);
     vpSide_->RenderUI(drawScene, drawOverlay);
 
     ImGui::End();
