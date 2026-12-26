@@ -21,9 +21,9 @@ MapCompiler::~MapCompiler() {}
 
 std::vector<CompilePreset> MapCompiler::GetPresets() {
     return {
-        {"Fast",  "-game portal2 -fast", "-game portal2 -fast", "-game portal2 -fast"},
-        {"Full",  "-game portal2",       "-game portal2",       "-game portal2"},
-        {"HDR",   "-game portal2 -hdr",  "-game portal2",       "-game portal2 -hdr"},
+        {"Fast",  "-fast", "-fast", "-fast"},
+        {"Full",  "",      "",      ""},
+        {"HDR",   "-hdr",  "",      "-hdr"},
     };
 }
 
@@ -141,22 +141,25 @@ std::vector<CompileResult> MapCompiler::RunCompile(
 
     // Tools live in gameDir/bin/
     std::filesystem::path binDir = gameDir / "bin";
+    std::filesystem::path contentDir = gameDir / "portal2";
+    if (!std::filesystem::exists(contentDir / "gameinfo.txt")) contentDir = gameDir;
+    const std::string gameArg = " -game \"" + std::filesystem::absolute(contentDir).string() + "\"";
 
     if (runVbsp) {
         auto vbsp = binDir / "vbsp.exe";
-        std::string args = preset.vbspArgs + " \"" + mapFile.string() + "\"";
+        std::string args = preset.vbspArgs + gameArg + " \"" + mapFile.string() + "\"";
         results.push_back(RunTool(vbsp, args, binDir));
         if (!results.back().success) return results;  // stop on failure
     }
     if (runVvis) {
         auto vvis = binDir / "vvis.exe";
-        std::string args = preset.vvisArgs + " \"" + mapFile.string() + "\"";
+        std::string args = preset.vvisArgs + gameArg + " \"" + mapFile.string() + "\"";
         results.push_back(RunTool(vvis, args, binDir));
         if (!results.back().success) return results;
     }
     if (runVrad) {
         auto vrad = binDir / "vrad.exe";
-        std::string args = preset.vradArgs + " \"" + mapFile.string() + "\"";
+        std::string args = preset.vradArgs + gameArg + " \"" + mapFile.string() + "\"";
         results.push_back(RunTool(vrad, args, binDir));
     }
 

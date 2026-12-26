@@ -278,6 +278,11 @@ void App::ProcessInput() {
                 if (e.key.repeat == 0) { saveFileDialog_ = true; }
             } else if (ctrl && k.sym == SDLK_o) {
                 if (e.key.repeat == 0) { openFileDialog_ = true; }
+            } else if (!ctrl && !(k.mod & KMOD_ALT) && e.key.repeat == 0 &&
+                       (k.sym == SDLK_r || k.sym == SDLK_e) && !gizmo_.dragging) {
+                gizmoMode_ = k.sym == SDLK_r ? GizmoMode::Rotate : GizmoMode::Translate;
+                setActiveTool(ToolType::Selection);
+                gizmo_.active = GizmoAxis::None;
             } else if (!ctrl && e.key.repeat == 0 && k.sym >= SDLK_1 && k.sym <= SDLK_5) {
                 int idx = k.sym - SDLK_1;
                 ToolType tools[5] = { ToolType::Selection, ToolType::Block, ToolType::Clip, ToolType::Vertex, ToolType::Entity };
@@ -1087,7 +1092,8 @@ void App::RenderToolPalette() {
         gizmo_.dragging = false;
         gizmo_.active = GizmoAxis::None;
     }
-    ImGui::TextDisabled("Drag an axis ring to rotate");
+    ImGui::Checkbox("Snap rotation to 90 degrees", &rotationSnap_);
+    ImGui::TextDisabled("R rotate | E move | Shift free rotate");
 
     ImGui::Separator();
     ImGui::Text("Beginner Palette");
@@ -2034,6 +2040,8 @@ bool App::UpdateGizmoInteraction() {
             float angle = glm::degrees(angleAt(mouse) - angleAt(gizmo_.dragStartScreen));
             while (angle > 180.f) angle -= 360.f;
             while (angle < -180.f) angle += 360.f;
+            if (rotationSnap_ && !(SDL_GetModState() & KMOD_SHIFT))
+                angle = std::round(angle / 90.f) * 90.f;
             float& previous = gizmo_.offset[static_cast<int>(axis) - 1];
             float delta = angle - previous;
             if (isBrush) RotateBrush(target, pivot, axis, delta); else RotateEntity(target, axis, delta);
@@ -3030,14 +3038,6 @@ void App::RenderCompileDialog() {
     ImGui::Checkbox("vrad.exe", &runVrad_);
 
     ImGui::Separator();
-    ImGui::Text("Tools:");
-    ImGui::Checkbox("vbsp.exe", &runVbsp_);
-    ImGui::SameLine();
-    ImGui::Checkbox("vvis.exe", &runVvis_);
-    ImGui::SameLine();
-    ImGui::Checkbox("vrad.exe", &runVrad_);
-
-    ImGui::Separator();
     ImGui::Text("Pointfile (Leak Visualizer):");
     ImGui::InputText("##pointfile", pointfilePath_, IM_ARRAYSIZE(pointfilePath_));
     ImGui::SameLine();
@@ -3060,7 +3060,8 @@ void App::RenderCompileDialog() {
 
         if (!portal2Dir_.empty()) {
             auto preset = presets[compilePresetIdx_];
-            std::filesystem::path mapFile = "/tmp/" + std::string(compileMapName_) + ".vmf";
+            std::filesystem::path mapFile = std::filesystem::temp_directory_path() /
+                (std::string(compileMapName_) + ".vmf");
             SaveVMF(mapFile);  // save current map first
 
             compileResults_ = mapCompiler_.RunCompile(

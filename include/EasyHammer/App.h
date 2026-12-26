@@ -223,6 +223,7 @@ private:
     bool running_ = true;
     EditorMode editorMode_ = EditorMode::Beginner;
     GizmoMode gizmoMode_ = GizmoMode::Translate;
+    bool rotationSnap_ = true;
 
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};
