@@ -112,6 +112,7 @@ private:
     void RenderRightSidebar();
     void RenderEntityProperties();
     void RenderConnections(uint32_t sourceId);
+    void RenderConnectionGraph();
     void RenderStatusBar();
     void RenderViewports();
 
@@ -224,6 +225,7 @@ private:
     EditorMode editorMode_ = EditorMode::Beginner;
     GizmoMode gizmoMode_ = GizmoMode::Translate;
     bool rotationSnap_ = true;
+    bool connectionGraphOpen_ = false;
 
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};

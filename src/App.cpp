@@ -3113,6 +3113,40 @@ void App::RenderRightSidebar() {
     ImGui::Separator();
     if (selection_.Count() == 0) ImGui::TextDisabled("Select an object to edit it.");
     RenderEntityProperties();
+    for (auto& brush : brushes_) {
+        if (selection_.GetSelected().count(brush.id) == 0) continue;
+        const AABB bounds = brush.ComputeBounds();
+        if (bounds.IsEmpty()) continue;
+        glm::vec3 size = bounds.Size();
+        if (size.x <= 0 || size.y <= 0 || size.z <= 0) continue;
+        ImGui::PushID(static_cast<int>(brush.id));
+        ImGui::TextUnformatted("Block dimensions");
+        static uint32_t editingId = 0;
+        static glm::vec3 dimensions;
+        if (editingId != brush.id) { editingId = brush.id; dimensions = size; }
+        ImGui::DragFloat3("Size XYZ", &dimensions.x, 1.f, 1.f, 65536.f, "%.1f");
+        if (ImGui::Button("Apply scale")) {
+            const auto before = brush.planes;
+            auto after = before;
+            const glm::vec3 scale = glm::clamp(dimensions, glm::vec3(1.f), glm::vec3(65536.f)) / size;
+            const glm::vec3 center = bounds.Center();
+            for (auto& plane : after) {
+                glm::vec3 n = plane.normal / scale;
+                float len = glm::length(n);
+                plane.dist = (plane.dist - glm::dot(plane.normal, center) + glm::dot(n, center)) / len;
+                plane.normal = n / len;
+            }
+            const uint32_t id = brush.id;
+            auto apply = [this, id](const std::vector<Plane>& planes) {
+                for (auto& b : brushes_) if (b.id == id) { b.planes = planes; break; }
+            };
+            undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                [apply, after]() { apply(after); }, [apply, before]() { apply(before); }, "Scale Block"));
+        }
+        ImGui::PopID();
+        break;
+    }
+    if (ImGui::Button("Open connection graph")) connectionGraphOpen_ = true;
 
     if (entityPropertiesRequested_) {
         ImGui::OpenPopup("Entity properties");
@@ -3259,6 +3293,7 @@ void App::RenderConnections(uint32_t sourceId) {
 
     ImGui::Separator();
     ImGui::TextUnformatted("Connections");
+    if (ImGui::Button("Open visual graph")) connectionGraphOpen_ = true;
     ImGui::TextWrapped("Choose an event, a destination, and an action.");
     for (size_t i = 0; i < entityIO_.links().size(); ++i) {
         const auto link = entityIO_.links()[i];
@@ -3364,6 +3399,136 @@ void App::RenderConnections(uint32_t sourceId) {
             [this, before]() { entityIO_ = before; }, "Add Connection"));
     }
     ImGui::EndDisabled();
+}
+
+void App::RenderConnectionGraph() {
+    if (!connectionGraphOpen_) return;
+    ImGui::SetNextWindowSize(ImVec2(850, 550), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Entity connection graph", &connectionGraphOpen_)) { ImGui::End(); return; }
+    ImGui::TextWrapped("Drag an output pin to an input pin to connect entities. Drag node headers to arrange them. Middle-drag pans.");
+    static std::unordered_map<uint32_t, ImVec2> positions;
+    static ImVec2 pan(20, 20);
+    static uint32_t draggingNode = 0, wireSource = 0;
+    static std::string wireOutput;
+    static ImVec2 dragOffset;
+    if (ImGui::Button("Reset layout")) { positions.clear(); pan = ImVec2(20, 20); }
+    ImGui::SameLine();
+    ImGui::TextDisabled("Select entities in the map to edit their properties.");
+    ImGui::BeginChild("GraphCanvas", ImVec2(0, 0), true,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImVec2 start = ImGui::GetCursorScreenPos();
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    ImGui::InvisibleButton("canvas", avail, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+    bool hovered = ImGui::IsItemHovered();
+    ImGuiIO& io = ImGui::GetIO();
+    if (hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0)) {
+        pan.x += io.MouseDelta.x; pan.y += io.MouseDelta.y;
+    }
+    auto* draw = ImGui::GetWindowDrawList();
+    auto plus = [](ImVec2 a, ImVec2 b) { return ImVec2(a.x+b.x, a.y+b.y); };
+    auto wire = [&](ImVec2 a, ImVec2 b, ImU32 color) {
+        float bend = std::max(45.f, std::abs(b.x-a.x)*0.45f);
+        draw->AddBezierCubic(a, ImVec2(a.x+bend,a.y), ImVec2(b.x-bend,b.y), b, color, 2.5f);
+    };
+    struct Pin { uint32_t id; std::string name; ImVec2 pos; bool output; };
+    std::vector<Pin> pins;
+    struct Node { ImVec2 p, end; std::string title; };
+    std::vector<Node> nodes;
+    const ImU32 outColor = IM_COL32(255, 170, 65, 255), inColor = IM_COL32(90, 190, 255, 255);
+    size_t index = 0;
+    for (const auto& e : entities_) {
+        if (!positions.count(e.id)) {
+            positions[e.id] = ImVec2(float(index)*300, 0);
+        }
+        ++index;
+        std::vector<std::string> outs, ins;
+        if (const auto* f = FindEntity(fgdDoc_, e.className)) {
+            for (const auto& p : f->outputs) outs.push_back(p.name);
+            for (const auto& p : f->inputs) ins.push_back(p.name);
+        }
+        if (outs.empty()) outs.push_back(e.className.find("button") != std::string::npos ? "OnPressed" : "OnTrigger");
+        if (ins.empty()) ins.push_back(e.className.find("door") != std::string::npos ? "Open" : "Trigger");
+        // Include custom names already used by saved connections.
+        for (const auto& link : entityIO_.links()) {
+            auto add = [](std::vector<std::string>& list, const std::string& value) {
+                if (std::find(list.begin(), list.end(), value) == list.end()) list.push_back(value);
+            };
+            if (link.srcEntityId == e.id) add(outs, link.srcOutput);
+            if (link.dstEntityId == e.id) add(ins, link.dstInput);
+        }
+        ImVec2 p = plus(plus(start, pan), positions[e.id]);
+        size_t rows = std::max(outs.size(), ins.size());
+        ImVec2 end(p.x+240, p.y+40+float(rows)*22);
+        nodes.push_back({p, end, e.className + " #" + std::to_string(e.id)});
+        for (size_t j=0; j<ins.size(); ++j) pins.push_back({e.id, ins[j], ImVec2(p.x,p.y+36+float(j)*22), false});
+        for (size_t j=0; j<outs.size(); ++j) pins.push_back({e.id, outs[j], ImVec2(end.x,p.y+36+float(j)*22), true});
+    }
+    if (hovered && ImGui::IsMouseClicked(0)) {
+        for (const auto& pin : pins) {
+            if (pin.output && std::hypot(io.MousePos.x-pin.pos.x, io.MousePos.y-pin.pos.y)<10) {
+                wireSource = pin.id; wireOutput = pin.name; break;
+            }
+        }
+        if (!wireSource) {
+            size_t n = 0;
+            for (const auto& e : entities_) {
+                const auto& node = nodes[n++];
+                if (io.MousePos.x >= node.p.x && io.MousePos.x <= node.end.x &&
+                    io.MousePos.y >= node.p.y && io.MousePos.y <= node.p.y+24) {
+                    draggingNode = e.id;
+                    dragOffset = ImVec2(io.MousePos.x-node.p.x, io.MousePos.y-node.p.y);
+                    break;
+                }
+            }
+        }
+    }
+    if (draggingNode && ImGui::IsMouseDown(0))
+        positions[draggingNode] = ImVec2(io.MousePos.x-start.x-pan.x-dragOffset.x, io.MousePos.y-start.y-pan.y-dragOffset.y);
+    auto findPin = [&](uint32_t id, const std::string& name, bool output) -> const Pin* {
+        for (const auto& pin : pins) if (pin.id == id && pin.name == name && pin.output == output) return &pin;
+        return nullptr;
+    };
+    draw->PushClipRect(start, plus(start, avail), true);
+    for (const auto& link : entityIO_.links()) {
+        auto* a = findPin(link.srcEntityId, link.srcOutput, true);
+        auto* b = findPin(link.dstEntityId, link.dstInput, false);
+        if (a && b) wire(a->pos, b->pos, outColor);
+    }
+    for (const auto& node : nodes) {
+        draw->AddRectFilled(node.p, node.end, IM_COL32(38,42,49,255), 6);
+        draw->AddRectFilled(node.p, ImVec2(node.end.x,node.p.y+24), IM_COL32(57,78,100,255), 5);
+        draw->AddText(ImVec2(node.p.x+8,node.p.y+4), IM_COL32_WHITE, node.title.c_str());
+    }
+    const Pin* drop = nullptr;
+    for (const auto& pin : pins) {
+        ImU32 color = pin.output ? outColor : inColor;
+        draw->AddCircleFilled(pin.pos, 5, color);
+        ImVec2 label = pin.pos;
+        label.x += pin.output ? -ImGui::CalcTextSize(pin.name.c_str()).x-9 : 9;
+        label.y -= 8;
+        draw->AddText(label, color, pin.name.c_str());
+        if (!pin.output && pin.id != wireSource && std::hypot(io.MousePos.x-pin.pos.x, io.MousePos.y-pin.pos.y)<12) drop = &pin;
+    }
+    if (wireSource) {
+        if (auto* a = findPin(wireSource, wireOutput, true)) wire(a->pos, io.MousePos, outColor);
+        if (ImGui::IsMouseReleased(0) && drop && hovered) {
+            for (auto& entity : entities_) {
+                if (entity.id == drop->id && entity.targetname.empty())
+                    entity.targetname = entity.className + "_" + std::to_string(entity.id);
+            }
+            IOLink link;
+            link.srcEntityId = wireSource; link.srcOutput = wireOutput;
+            link.dstEntityId = drop->id; link.dstInput = drop->name;
+            EntityIO before = entityIO_, after = before;
+            after.AddLink(link);
+            undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                [this, after]() { entityIO_ = after; }, [this, before]() { entityIO_ = before; }, "Connect Nodes"));
+        }
+    }
+    if (!ImGui::IsMouseDown(0)) { draggingNode = 0; wireSource = 0; wireOutput.clear(); }
+    draw->PopClipRect();
+    ImGui::EndChild();
+    ImGui::End();
 }
 
 void App::RenderStatusBar() {
@@ -3744,6 +3909,7 @@ void App::Run() {
         UpdateInteractions();
         RenderStatusBar();
         RenderCompileDialog();
+        RenderConnectionGraph();
         RenderTextureApplier();
 
         // File dialogs.  OpenPopup is only called when the popup is not already
