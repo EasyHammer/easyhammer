@@ -30,11 +30,9 @@ std::vector<CompilePreset> MapCompiler::GetPresets() {
 bool MapCompiler::DetectLeaks(const std::string& log) {
     // Leak indicators in vbsp/vrad output
     const char* leakSignatures[] = {
-        "LEAK",
-        "leak",
-        "Entity %s",
-        "Pointfile",
-        ".lin",
+        "**** leaked ****",
+        "**** LEAKED ****",
+        " leaked!",
     };
     for (const char* sig : leakSignatures) {
         if (log.find(sig) != std::string::npos) return true;
@@ -149,7 +147,7 @@ std::vector<CompileResult> MapCompiler::RunCompile(
         auto vbsp = binDir / "vbsp.exe";
         std::string args = preset.vbspArgs + gameArg + " \"" + mapFile.string() + "\"";
         results.push_back(RunTool(vbsp, args, binDir));
-        if (!results.back().success) return results;  // stop on failure
+        if (!results.back().success || results.back().leakDetected) return results;
     }
     if (runVvis) {
         auto vvis = binDir / "vvis.exe";

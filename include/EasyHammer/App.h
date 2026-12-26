@@ -181,7 +181,7 @@ private:
     void HandleCompileKey(const SDL_Keysym& key);
 
     // Transform gizmo mode: translate (move) or rotate (spin around an axis)
-    enum class GizmoMode { Translate, Rotate };
+    enum class GizmoMode { Translate, Rotate, Scale };
     // Transform gizmo (translate + rotate) -- Milestone 2
     enum class GizmoAxis { None, X, Y, Z };
     bool UpdateGizmoInteraction();
@@ -236,6 +236,7 @@ private:
 
     // Transform gizmo state (translate + rotate)
     struct GizmoState {
+        std::vector<Plane> originalPlanes;
         GizmoAxis active = GizmoAxis::None;
         bool dragging = false;
         uint32_t targetId = 0;

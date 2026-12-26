@@ -251,7 +251,7 @@ endif()
 if(WIN32)
   set_target_properties(EasyHammer PROPERTIES WIN32_EXECUTABLE TRUE)
   target_link_libraries(EasyHammer PRIVATE
-    opengl32 gdi32 user32 shell32
+    opengl32 gdi32 user32 shell32 comdlg32
   )
   if(MINGW)
     target_compile_options(EasyHammer PRIVATE -static -static-libgcc -static-libstdc++)

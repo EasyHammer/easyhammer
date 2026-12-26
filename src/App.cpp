@@ -22,6 +22,13 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
+#include <SDL2/SDL_syswm.h>
+
+static HWND EditorDialogOwner(SDL_Window* window) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    return window && SDL_GetWindowWMInfo(window, &info) ? info.info.win.window : nullptr;
+}
 #endif
 
 App::App() {}
@@ -311,6 +318,8 @@ void App::ProcessInput() {
                         if (gizmoMode_ == GizmoMode::Translate) {
                             if (gizmo_.isBrush) MoveBrushTo(gizmo_.targetId, gizmo_.origin);
                             else MoveEntityTo(gizmo_.targetId, gizmo_.origin);
+                        } else if (gizmoMode_ == GizmoMode::Scale) {
+                            for (auto& b : brushes_) if (b.id == gizmo_.targetId) b.planes = gizmo_.originalPlanes;
                         } else {
                             float angle = gizmo_.offset[static_cast<int>(gizmo_.active) - 1];
                             if (gizmo_.isBrush) RotateBrush(gizmo_.targetId, gizmo_.origin, gizmo_.active, -angle);
@@ -1085,13 +1094,19 @@ void App::RenderToolPalette() {
 
     ImGui::Separator();
     ImGui::TextUnformatted("Transform");
-    const char* gizmoNames[] = { "Translate", "Rotate" };
+    const char* gizmoNames[] = { "Translate", "Rotate", "Scale blocks" };
     int cur = (int)gizmoMode_;
-    if (ImGui::Combo("##gizmo", &cur, gizmoNames, 2)) {
+    if (ImGui::Combo("##gizmo", &cur, gizmoNames, 3)) {
         gizmoMode_ = (GizmoMode)cur;
         gizmo_.dragging = false;
         gizmo_.active = GizmoAxis::None;
     }
+    if (ImGui::Button("Move")) { gizmoMode_ = GizmoMode::Translate; setActiveTool(ToolType::Selection); }
+    ImGui::SameLine();
+    if (ImGui::Button("Rotate")) { gizmoMode_ = GizmoMode::Rotate; setActiveTool(ToolType::Selection); }
+    ImGui::SameLine();
+    if (ImGui::Button("Scale")) { gizmoMode_ = GizmoMode::Scale; setActiveTool(ToolType::Selection); }
+    if (gizmoMode_ == GizmoMode::Scale) ImGui::TextWrapped("Select a block, then drag an axis handle to resize it.");
     ImGui::Checkbox("Snap rotation to 90 degrees", &rotationSnap_);
     ImGui::TextDisabled("R rotate | E move | Shift free rotate");
 
@@ -1978,7 +1993,8 @@ bool App::UpdateGizmoInteraction() {
         glm::vec2 origin = ProjectToScreen(center, *vp);
         for (int i = 1; i <= 3; ++i) {
             auto axis = static_cast<GizmoAxis>(i);
-            if (gizmoMode_ == GizmoMode::Translate) {
+            if (gizmoMode_ != GizmoMode::Rotate) {
+                if (gizmoMode_ == GizmoMode::Scale && !brush) continue;
                 glm::vec2 end = ProjectToScreen(center + GizmoAxisDir(axis) * length, *vp);
                 float t = 0.f;
                 if (glm::length(end - origin) < 8.f) continue;
@@ -2004,6 +2020,8 @@ bool App::UpdateGizmoInteraction() {
             gizmo_.view = vp->type();
             gizmo_.dragStartScreen = mouse;
             gizmo_.origin = center;
+            if (gizmoMode_ == GizmoMode::Scale && brush)
+                for (const auto& b : brushes_) if (b.id == id) gizmo_.originalPlanes = b.planes;
         }
     }
     if (!gizmo_.dragging) return false;
@@ -2022,6 +2040,25 @@ bool App::UpdateGizmoInteraction() {
             gizmo_.offset = dir * distance;
             glm::vec3 pos = pivot + dir * (std::round(distance / std::max(1, gridSnap_)) * std::max(1, gridSnap_));
             if (isBrush) MoveBrushTo(target, pos); else MoveEntityTo(target, pos);
+        }
+    } else if (gizmoMode_ == GizmoMode::Scale) {
+        glm::vec2 start = ProjectToScreen(pivot, *vp);
+        glm::vec2 end = ProjectToScreen(pivot + dir * length, *vp);
+        glm::vec2 projected = end - start;
+        float squared = glm::dot(projected, projected);
+        if (isBrush && squared > 1.f) {
+            float factor = std::max(0.02f, 1.f + glm::dot(mouse - gizmo_.dragStartScreen, projected) / squared);
+            int component = static_cast<int>(axis) - 1;
+            glm::vec3 scale(1.f); scale[component] = factor;
+            for (auto& b : brushes_) if (b.id == target) {
+                b.planes = gizmo_.originalPlanes;
+                for (auto& p : b.planes) {
+                    glm::vec3 n = p.normal / scale;
+                    float len = glm::length(n);
+                    p.dist = (p.dist - glm::dot(p.normal, pivot) + glm::dot(n, pivot)) / len;
+                    p.normal = n / len;
+                }
+            }
         }
     } else {
         glm::vec3 ref = std::abs(dir.z) > 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
@@ -2058,6 +2095,15 @@ bool App::UpdateGizmoInteraction() {
                 undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
                     [apply, end]() { apply(end); }, [apply, pivot]() { apply(pivot); }, "Move Selection"));
             }
+        } else if (gizmoMode_ == GizmoMode::Scale) {
+            std::vector<Plane> before = gizmo_.originalPlanes, after;
+            for (const auto& b : brushes_) if (b.id == target) after = b.planes;
+            auto apply = [this, target](const std::vector<Plane>& planes) {
+                for (auto& b : brushes_) if (b.id == target) { b.planes = planes; break; }
+            };
+            if (!after.empty() && !before.empty())
+                undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                    [apply, after]() { apply(after); }, [apply, before]() { apply(before); }, "Scale Block"));
         } else {
             float angle = gizmo_.offset[static_cast<int>(axis) - 1];
             if (std::abs(angle) > 0.01f) {
@@ -3060,9 +3106,59 @@ void App::RenderCompileDialog() {
 
         if (!portal2Dir_.empty()) {
             auto preset = presets[compilePresetIdx_];
-            std::filesystem::path mapFile = std::filesystem::temp_directory_path() /
-                (std::string(compileMapName_) + ".vmf");
-            SaveVMF(mapFile);  // save current map first
+            std::string mapName = compileMapName_;
+            if (mapName.empty() || !std::all_of(mapName.begin(), mapName.end(), [](unsigned char c) {
+                    return std::isalnum(c) || c == '_' || c == '-';
+                })) {
+                compileLog_ = "Use letters, numbers, underscores or hyphens for the map name.";
+                compiling_ = false;
+                ImGui::End();
+                return;
+            }
+            std::error_code ec;
+            // Current Portal 2 tools restrict filesystem writes to the
+            // installation tree. VBSP creates its log beside the VMF.
+            auto temp = std::filesystem::absolute(portal2Dir_, ec) / "sdk_content" / "maps";
+            auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            auto work = temp / ("EasyHammer-" + std::to_string(stamp));
+            if (ec || !std::filesystem::create_directory(work, ec)) {
+                compileLog_ = "Cannot create compile directory inside Portal 2 SDK maps: " + work.string() + "\n" + ec.message();
+                compiling_ = false;
+                ImGui::End();
+                return;
+            }
+            auto mapFile = work / (std::filesystem::path(compileMapName_).filename().string() + ".vmf");
+            if (!SaveVMF(mapFile)) {
+                compileLog_ = "Cannot save the temporary VMF: " + mapFile.string();
+                compiling_ = false;
+                ImGui::End();
+                return;
+            }
+
+            for (const auto& entity : entities_) {
+                if (entity.className != "info_player_start") continue;
+                bool floorBelow = false;
+                float nearestTop = std::numeric_limits<float>::max();
+                for (const auto& brush : brushes_) {
+                    float bottom = -std::numeric_limits<float>::max();
+                    float top = std::numeric_limits<float>::max();
+                    bool intersects = true;
+                    for (const auto& p : brush.planes) {
+                        float remaining = p.dist - p.normal.x * entity.origin.x - p.normal.y * entity.origin.y;
+                        if (std::abs(p.normal.z) < 0.00001f) {
+                            if (remaining < -0.01f) { intersects = false; break; }
+                        } else if (p.normal.z > 0) top = std::min(top, remaining / p.normal.z);
+                        else bottom = std::max(bottom, remaining / p.normal.z);
+                    }
+                    if (!intersects || bottom > top || top == std::numeric_limits<float>::max()) continue;
+                    if (top <= entity.origin.z + 0.1f) floorBelow = true;
+                    else if (bottom > entity.origin.z) nearestTop = std::min(nearestTop, top);
+                }
+                if (!floorBelow && nearestTop != std::numeric_limits<float>::max()) {
+                    compileLog_ += "Warning: player start has no world brush below it. A brush above ends at Z "
+                        + std::to_string(nearestTop) + ". Check the player height.\n";
+                }
+            }
 
             compileResults_ = mapCompiler_.RunCompile(
                 portal2Dir_, mapFile, preset,
@@ -3073,7 +3169,7 @@ void App::RenderCompileDialog() {
                 if (!r.stderrLog.empty()) compileLog_ += "\nSTDERR:\n" + r.stderrLog;
                 compileLog_ += "\n--- exit code: " + std::to_string(r.exitCode) + " ---\n";
                 if (r.leakDetected) {
-                    compileLog_ += ">>> LEAK DETECTED <<<\n";
+                    compileLog_ += ">>> LEAK DETECTED: VVIS/VRAD skipped. Seal the map with world brushes; use the .lin pointfile to locate the opening. <<<\n";
                     // Auto-load .lin pointfile if not manually set
                     if (pointfilePath_[0] == '\0') {
                         std::filesystem::path autoLin =
@@ -3085,6 +3181,22 @@ void App::RenderCompileDialog() {
                             compileLog_ += "Pointfile auto-loaded: " + autoLin.string() + "\n";
                         }
                     }
+                }
+            }
+            bool succeeded = runVbsp_ && !compileResults_.empty();
+            for (const auto& r : compileResults_) succeeded = succeeded && r.success && !r.leakDetected;
+            if (succeeded) {
+                auto bsp = work / (mapName + ".bsp");
+                auto maps = portal2Dir_ / "portal2" / "maps";
+                std::filesystem::create_directories(maps, ec);
+                if (!ec) std::filesystem::copy_file(bsp, maps / bsp.filename(),
+                    std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) {
+                    compileLog_ += "Could not publish BSP to Portal 2 maps: " + ec.message() + "\n";
+                } else {
+                    compileLog_ += "Published " + (maps / bsp.filename()).string() + "\n";
+                    compileLog_ += mapCompiler_.LaunchGame(portal2Dir_, mapName)
+                        ? "Game launch requested.\n" : "Game launch failed.\n";
                 }
             }
         }
@@ -3407,6 +3519,9 @@ void App::RenderConnectionGraph() {
     if (!ImGui::Begin("Entity connection graph", &connectionGraphOpen_)) { ImGui::End(); return; }
     ImGui::TextWrapped("Drag an output pin to an input pin to connect entities. Drag node headers to arrange them. Middle-drag pans.");
     static std::unordered_map<uint32_t, ImVec2> positions;
+    static std::unordered_map<uint32_t, std::vector<std::string>> customInputs, customOutputs;
+    static uint32_t inspected = 0;
+    static char pinName[128] = "";
     static ImVec2 pan(20, 20);
     static uint32_t draggingNode = 0, wireSource = 0;
     static std::string wireOutput;
@@ -3414,6 +3529,22 @@ void App::RenderConnectionGraph() {
     if (ImGui::Button("Reset layout")) { positions.clear(); pan = ImVec2(20, 20); }
     ImGui::SameLine();
     ImGui::TextDisabled("Select entities in the map to edit their properties.");
+    if (inspected) {
+        ImGui::PushID("pinInspector");
+        ImGui::Text("Node #%u", inspected);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(160);
+        ImGui::InputText("##pinname", pinName, sizeof(pinName));
+        ImGui::SameLine();
+        if (ImGui::Button("Add input") && pinName[0]) {
+            customInputs[inspected].push_back(pinName); pinName[0] = 0;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Add output") && pinName[0]) {
+            customOutputs[inspected].push_back(pinName); pinName[0] = 0;
+        }
+        ImGui::PopID();
+    }
     ImGui::BeginChild("GraphCanvas", ImVec2(0, 0), true,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImVec2 start = ImGui::GetCursorScreenPos();
@@ -3448,6 +3579,10 @@ void App::RenderConnectionGraph() {
         }
         if (outs.empty()) outs.push_back(e.className.find("button") != std::string::npos ? "OnPressed" : "OnTrigger");
         if (ins.empty()) ins.push_back(e.className.find("door") != std::string::npos ? "Open" : "Trigger");
+        for (const auto& name : customInputs[e.id])
+            if (std::find(ins.begin(), ins.end(), name) == ins.end()) ins.push_back(name);
+        for (const auto& name : customOutputs[e.id])
+            if (std::find(outs.begin(), outs.end(), name) == outs.end()) outs.push_back(name);
         // Include custom names already used by saved connections.
         for (const auto& link : entityIO_.links()) {
             auto add = [](std::vector<std::string>& list, const std::string& value) {
@@ -3476,6 +3611,7 @@ void App::RenderConnectionGraph() {
                 if (io.MousePos.x >= node.p.x && io.MousePos.x <= node.end.x &&
                     io.MousePos.y >= node.p.y && io.MousePos.y <= node.p.y+24) {
                     draggingNode = e.id;
+                    inspected = e.id;
                     dragOffset = ImVec2(io.MousePos.x-node.p.x, io.MousePos.y-node.p.y);
                     break;
                 }
@@ -3588,19 +3724,23 @@ void App::ShowOpenDialog() {
 #ifdef _WIN32
     OPENFILENAME ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = nullptr;
-    ofn.lpstrFilter = "All Files (*.*)\0*.*\0VMF Files (*.vmf)\0*.vmf\0FGD Files (*.fgd)\0*.fgd\0";
-    ofn.lpstrFile = filePath_;
-    ofn.nMaxFile = sizeof(filePath_);
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+    ofn.hwndOwner = EditorDialogOwner(window_);
+    ofn.lpstrFilter = "VMF Files (*.vmf)\0*.vmf\0FGD Files (*.fgd)\0*.fgd\0All Files (*.*)\0*.*\0";
+    char selected[4096] = {};
+    ofn.lpstrFile = selected;
+    ofn.nMaxFile = sizeof(selected);
+    ofn.lpstrDefExt = "vmf";
+    ofn.lpstrTitle = "Open";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if (GetOpenFileNameA(&ofn)) {
-        std::string ext = filePath_;
+        std::string ext = selected;
         size_t dot = ext.rfind('.');
         if (dot != std::string::npos) {
             std::string extension = ext.substr(dot);
-            if (extension == ".vmf") LoadVMF(filePath_);
+            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            if (extension == ".vmf") LoadVMF(selected);
             else if (extension == ".fgd") {
-                fgdDoc_ = ParseFGD(filePath_);
+                fgdDoc_ = ParseFGD(selected);
                 fgdLoaded_ = !fgdDoc_.entities.empty();
             }
         }
@@ -3615,13 +3755,17 @@ void App::ShowSaveDialog() {
 #ifdef _WIN32
     OPENFILENAME ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = nullptr;
+    ofn.hwndOwner = EditorDialogOwner(window_);
     ofn.lpstrFilter = "VMF Files (*.vmf)\0*.vmf\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = filePath_;
-    ofn.nMaxFile = sizeof(filePath_);
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    char selected[4096] = {};
+    snprintf(selected, sizeof(selected), "%s", filePath_);
+    ofn.lpstrFile = selected;
+    ofn.nMaxFile = sizeof(selected);
+    ofn.lpstrDefExt = "vmf";
+    ofn.lpstrTitle = "Save VMF";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if (GetSaveFileNameA(&ofn)) {
-        SaveVMF(filePath_);
+        if (SaveVMF(selected)) snprintf(filePath_, sizeof(filePath_), "%s", selected);
     }
 #else
     saveFileDialog_ = true;
@@ -3912,6 +4056,10 @@ void App::Run() {
         RenderConnectionGraph();
         RenderTextureApplier();
 
+#ifdef _WIN32
+        if (openFileDialog_) { openFileDialog_ = false; ShowOpenDialog(); }
+        if (saveFileDialog_) { saveFileDialog_ = false; ShowSaveDialog(); }
+#else
         // File dialogs.  OpenPopup is only called when the popup is not already
         // open - calling it every frame would steal keyboard focus from the
         // path InputText and make typing impossible.
@@ -3965,6 +4113,7 @@ void App::Run() {
             saveFileDialog_ = false;
         }
 
+#endif
         ImGui::Render();
         glViewport(0, 0, (int)ImGui::GetIO().DisplaySize.x, (int)ImGui::GetIO().DisplaySize.y);
         glClearColor(0.118f, 0.118f, 0.118f, 1.0f);
