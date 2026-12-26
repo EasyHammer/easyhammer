@@ -37,7 +37,7 @@ FetchContent_Populate(glm)
 FetchContent_Declare(
   imgui
   GIT_REPOSITORY https://github.com/ocornut/imgui.git
-  GIT_TAG        docking
+  GIT_TAG        v1.90.9-docking
   GIT_SHALLOW    TRUE
 )
 FetchContent_Populate(imgui)
@@ -194,7 +194,6 @@ add_executable(EasyHammer
   ${SOURCEPP_COMPRESSION_SOURCES}
   ${VPKPP_SOURCES}
   ${MDLPP_SOURCES}
-  ${CMAKE_SOURCE_DIR}/src/crypto_stub.cpp
 )
 
 target_include_directories(EasyHammer PRIVATE
@@ -204,10 +203,6 @@ target_include_directories(EasyHammer PRIVATE
   ${glm_SOURCE_DIR}
   ${kvpp_SOURCE_DIR}
   ${kvpp_SOURCE_DIR}/include
-  ${kvpp_SOURCE_DIR}/include/sourcepp
-  ${kvpp_SOURCE_DIR}/include/sourcepp/parser
-  ${kvpp_SOURCE_DIR}/include/kvpp
-  ${kvpp_SOURCE_DIR}/include/toolpp
   ${bufferstream_SOURCE_DIR}
   ${bufferstream_SOURCE_DIR}/include
   ${hattrie_SOURCE_DIR}/include
@@ -217,13 +212,9 @@ target_include_directories(EasyHammer PRIVATE
   ${bcdec_SOURCE_DIR}/include
   ${stb_SOURCE_DIR}
   ${stb_SOURCE_DIR}/deprecated
-  ${kvpp_SOURCE_DIR}/include/vtfpp
-  ${kvpp_SOURCE_DIR}/include/mdlpp
 )
 if(NOT WIN32)
   target_include_directories(EasyHammer PRIVATE
-    ${kvpp_SOURCE_DIR}/include/vpkpp
-    ${kvpp_SOURCE_DIR}/include/vpkpp/format
     ${minizip-ng_SOURCE_DIR}
     ${minizip-ng_BINARY_DIR}
   )
@@ -247,17 +238,41 @@ if(NOT WIN32)
 endif(NOT WIN32)
 
 target_compile_features(EasyHammer PRIVATE cxx_std_20)
+target_compile_definitions(EasyHammer PRIVATE SDL_MAIN_HANDLED NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # sourcepp headers use std::filesystem/std::string without including them;
 # force-include a prefix header for C++ sources so the fetched sources compile standalone.
-target_compile_options(EasyHammer PRIVATE
-  $<$<COMPILE_LANGUAGE:CXX>:-include EasyHammer/force_include.h>
-)
+if(MSVC)
+  target_compile_options(EasyHammer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/FIEasyHammer/force_include.h>)
+else()
+  target_compile_options(EasyHammer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include> $<$<COMPILE_LANGUAGE:CXX>:EasyHammer/force_include.h>)
+endif()
 
 if(WIN32)
+  set_target_properties(EasyHammer PROPERTIES WIN32_EXECUTABLE TRUE)
   target_link_libraries(EasyHammer PRIVATE
     opengl32 gdi32 user32 shell32
   )
-  target_compile_options(EasyHammer PRIVATE -static -static-libgcc -static-libstdc++)
-  target_link_options(EasyHammer PRIVATE -static -static-libgcc -static-libstdc++)
+  if(MINGW)
+    target_compile_options(EasyHammer PRIVATE -static -static-libgcc -static-libstdc++)
+    target_link_options(EasyHammer PRIVATE -static -static-libgcc -static-libstdc++)
+  endif()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(eh_tests
+    tests/test_main.cpp src/Brush.cpp src/VMF.cpp src/Pointfile.cpp src/EntityIO.cpp
+    ${SOURCEPP_CORE_SOURCES}
+  )
+  get_target_property(EH_INCLUDE_DIRS EasyHammer INCLUDE_DIRECTORIES)
+  target_include_directories(eh_tests PRIVATE ${EH_INCLUDE_DIRS})
+  target_compile_features(eh_tests PRIVATE cxx_std_20)
+  target_compile_definitions(eh_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(MSVC)
+    target_compile_options(eh_tests PRIVATE /FIEasyHammer/force_include.h)
+  else()
+    target_compile_options(eh_tests PRIVATE -include EasyHammer/force_include.h)
+  endif()
+  add_test(NAME eh_tests COMMAND eh_tests)
 endif()

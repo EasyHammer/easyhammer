@@ -29,6 +29,7 @@ App::App() {}
 App::~App() { Shutdown(); }
 
 bool App::Init() {
+    SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return false;
@@ -125,6 +126,9 @@ bool App::Init() {
     vp3D_->eye   = glm::vec3(-256.f, -256.f, 256.f);
     vp3D_->target= glm::vec3(0.f, 0.f, 0.f);
     vp3D_->up    = glm::vec3(0.f, 0.f, 1.f);
+    glm::vec3 forward = glm::normalize(vp3D_->target - vp3D_->eye);
+    vp3D_->yaw = glm::degrees(std::atan2(forward.y, forward.x));
+    vp3D_->pitch = glm::degrees(std::asin(forward.z));
 
     vpTop_->eye   = glm::vec3(0.f, 0.f, 512.f);
     vpTop_->target= glm::vec3(0.f, 0.f, 0.f);
@@ -148,13 +152,21 @@ bool App::Init() {
 }
 
 void App::Shutdown() {
+    if (!window_ && !glContext_ && !ImGui::GetCurrentContext()) return;
+    if (glContext_) SDL_GL_MakeCurrent(window_, glContext_);
+    vp3D_.reset(); vpTop_.reset(); vpFront_.reset(); vpSide_.reset();
+    if (glContext_) ClearTextureCache();
+    if (ImGui::GetCurrentContext()) {
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
+    }
 
     if (glContext_) SDL_GL_DeleteContext(glContext_);
     if (window_) SDL_DestroyWindow(window_);
     SDL_Quit();
+    glContext_ = nullptr;
+    window_ = nullptr;
 }
 
 void App::setEditorMode(EditorMode m) {
@@ -249,7 +261,8 @@ void App::ProcessInput() {
     while (SDL_PollEvent(&e)) {
         ImGui_ImplSDL2_ProcessEvent(&e);
         if (e.type == SDL_QUIT) running_ = false;
-        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE)
+        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE &&
+            window_ && e.window.windowID == SDL_GetWindowID(window_))
             running_ = false;
 
         if (e.type == SDL_KEYDOWN && !ImGui::GetIO().WantCaptureKeyboard) {
@@ -289,12 +302,26 @@ void App::ProcessInput() {
                     blockTool_.active = false;
                     clipTool_.active = false;
                     vertexTool_.dragging = false;
-                    if (gizmo_.dragging) { gizmo_.dragging = false; gizmo_.active = GizmoAxis::None; }
+                    if (gizmo_.dragging) {
+                        if (gizmoMode_ == GizmoMode::Translate) {
+                            if (gizmo_.isBrush) MoveBrushTo(gizmo_.targetId, gizmo_.origin);
+                            else MoveEntityTo(gizmo_.targetId, gizmo_.origin);
+                        } else {
+                            float angle = gizmo_.offset[static_cast<int>(gizmo_.active) - 1];
+                            if (gizmo_.isBrush) RotateBrush(gizmo_.targetId, gizmo_.origin, gizmo_.active, -angle);
+                            else RotateEntity(gizmo_.targetId, gizmo_.active, -angle);
+                        }
+                        gizmo_.dragging = false;
+                        gizmo_.active = GizmoAxis::None;
+                    }
                 }
             }
         }
     }
 
+}
+
+void App::UpdateInteractions() {
     ImGuiIO& io = ImGui::GetIO();
 
     if (placement_.active) {
@@ -484,7 +511,7 @@ void App::UpdatePlacementInteraction() {
             } else if (placement_.kind == PlacementKind::Entity) {
                 glm::vec3 origin = world;
                 std::string cls = placement_.entityClass;  // may be empty for a "blank" entity
-                if (cls.empty()) cls = "info_player_start";  // blank defaults to player start
+                if (cls.empty()) cls = "info_null";  // replace this class in Properties
                 auto idHolder = std::make_shared<uint32_t>(0);
                 undoStack_.Push(std::make_unique<LambdaCommand<
                     std::function<void()>,
@@ -497,6 +524,7 @@ void App::UpdatePlacementInteraction() {
                     },
                     "Place Entity"));
                 CancelPlacement();  // entity placement is one-shot
+                setActiveTool(ToolType::Selection);
             }
         }
     } else {
@@ -554,13 +582,24 @@ bool App::UpdateSelectionInteraction() {
     if (activeTool_ != ToolType::Selection) return false;
     ImGuiIO& io = ImGui::GetIO();
     bool leftPressed = io.MouseDown[0] && !prevLeftDown_;
-    if (!leftPressed) return false;
-    if (gizmo_.dragging) return false;
+    if (gizmo_.dragging || linkDragging_) return false;
 
     Viewport* hv = HoveredViewport();
     if (!hv) return false;
     glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
 
+    if (io.MouseDown[1] && !prevRightDown_) {
+        uint32_t id = PickEntity(*hv, local, 16.f);
+        if (id) {
+            selection_.Clear();
+            selection_.Select(id);
+            selectedEntityId_ = id;
+            for (const auto& e : entities_) if (e.id == id) selectedEntityClass_ = e.className;
+            entityPropertiesRequested_ = true;
+            return true;
+        }
+    }
+    if (!leftPressed) return false;
     bool shift = io.KeyShift;
     uint32_t entId = PickEntity(*hv, local, 16.f);
     if (entId != 0) {
@@ -580,7 +619,7 @@ bool App::UpdateSelectionInteraction() {
         gizmo_.targetId = 0;
         return true;
     }
-    // Right-click an entity to select it and open its properties panel
+    // Right-click properties are handled before left-click selection.
     // (where its class can be changed via the class selector).
     if (io.MouseDown[1] && !prevRightDown_) {
         uint32_t rEnt = PickEntity(*hv, local, 16.f);
@@ -967,7 +1006,7 @@ void App::RenderTopBar() {
 }
 
 void App::RenderToolPalette() {
-    ImGui::Begin("Tools");
+    if (!ImGui::Begin("Tools")) { ImGui::End(); return; }
     ImGui::Text("Tool Palette");
     ImGui::Separator();
 
@@ -1025,7 +1064,7 @@ void App::RenderToolPalette() {
             ImGui::TextColored(ImVec4(0.3f, 0.9f, 1.f, 1.f), "Class: %s", selectedEntityClass_.c_str());
         }
     } else if (activeTool_ == ToolType::Selection) {
-        ImGui::TextWrapped("Selection: click to select, drag gizmo to move, drag entity to link. Del deletes.");
+        ImGui::TextWrapped("Click to select. Drag arrows to move or choose Rotate for rings. Right-click an entity for properties. Alt+drag connects entities. Del deletes.");
     }
 
     ImGui::Separator();
@@ -1040,7 +1079,7 @@ void App::RenderToolPalette() {
     ImGui::SliderFloat("##thickness", &blockThickness_, 16.f, 512.f, "Block depth %.0f");
 
     ImGui::Separator();
-    ImGui::Text("Gizmo Mode");
+    ImGui::TextUnformatted("Transform");
     const char* gizmoNames[] = { "Translate", "Rotate" };
     int cur = (int)gizmoMode_;
     if (ImGui::Combo("##gizmo", &cur, gizmoNames, 2)) {
@@ -1057,7 +1096,7 @@ void App::RenderToolPalette() {
     static const PaletteBtn buttons[] = {
         { "Wall",         PlacementKind::BrushWall, {} },
         { "Cube",         PlacementKind::BrushCube, {} },
-        { "Button",       PlacementKind::Entity, {"prop_button", "prop_floor_button"} },
+        { "Button",       PlacementKind::Entity, {"prop_floor_button", "prop_button"} },
         { "Faith Plate",  PlacementKind::Entity, {"trigger_catapult"} },
         { "Laser",        PlacementKind::Entity, {"prop_laser_emitter", "prop_laser_catcher", "env_laser"} },
         { "Funnel",       PlacementKind::Entity, {"prop_funnel", "prop_survival_funnel"} },
@@ -1460,6 +1499,7 @@ void App::ChangeEntityClass(uint32_t id, const std::string& newClass) {
 
     std::string oldClass = ent->className;
     ent->className = newClass;
+    // Keep an existing targetname stable so other connections continue to work.
 
     // Update the classname keyvalue
     auto& kvs = entityKeyValues_[id];
@@ -1666,10 +1706,14 @@ bool App::ScreenPointToAxisDistance(const glm::vec2& p0, const glm::vec2& p1,
 }
 
 void App::RenderTransformGizmo(Viewport& vp) {
+    if (!gizmo_.targetId || selection_.Count() != 1 || !selection_.IsSelected(gizmo_.targetId)) return;
     // Determine gizmo origin: current dragged position if dragging, else target origin
     glm::vec3 origin = gizmo_.origin;
-    if (gizmo_.dragging && gizmo_.active != GizmoAxis::None)
-        origin = SnapToGrid(gizmo_.origin + gizmo_.offset);
+    if (gizmo_.dragging && gizmoMode_ == GizmoMode::Translate) {
+        int component = static_cast<int>(gizmo_.active) - 1;
+        if (component >= 0 && component < 3)
+            origin[component] += std::round(gizmo_.offset[component] / std::max(1, gridSnap_)) * std::max(1, gridSnap_);
+    }
 
     const float axisLen = 64.f;
 
@@ -1702,7 +1746,7 @@ void App::RenderTransformGizmo(Viewport& vp) {
             GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
             glm::vec3 dir = GizmoAxisDir(axis);
             // Two screen-space tangent vectors spanning the ring plane
-            glm::vec3 worldUp(0.f, 0.f, 1.f);
+            glm::vec3 worldUp = std::abs(dir.z) > 0.9f ? glm::vec3(0.f, 1.f, 0.f) : glm::vec3(0.f, 0.f, 1.f);
             glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
             if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
             glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
@@ -1747,6 +1791,17 @@ void App::RenderTransformGizmo(Viewport& vp) {
             glVertex2f(sOrigin.x, sOrigin.y);
             glVertex2f(sEnd.x, sEnd.y);
             glEnd();
+            glm::vec2 along = sEnd - sOrigin;
+            if (glm::length(along) > 12.f) {
+                along = glm::normalize(along);
+                glm::vec2 across(-along.y, along.x);
+                glm::vec2 base = sEnd - along * 10.f;
+                glBegin(GL_TRIANGLES);
+                glVertex2f(sEnd.x, sEnd.y);
+                glVertex2f(base.x + across.x * 4.f, base.y + across.y * 4.f);
+                glVertex2f(base.x - across.x * 4.f, base.y - across.y * 4.f);
+                glEnd();
+            }
         }
     }
 
@@ -1767,28 +1822,15 @@ void App::RenderTransformGizmo(Viewport& vp) {
 }
 
 void App::MoveBrushTo(uint32_t id, const glm::vec3& center) {
-    for (auto& b : brushes_) {
-        if (b.id != id) continue;
-        AABB box = b.ComputeBounds();
-        if (box.IsEmpty()) return;
-        glm::vec3 halfSize = box.Size() * 0.5f;
-        glm::vec3 minP = center - halfSize;
-        glm::vec3 maxP = center + halfSize;
-        std::vector<std::string> oldTex = b.faceTextures;
-        b.planes.clear();
-        b.faceTextures.clear();
-        b.planes.push_back(Plane(glm::vec3(-1.f, 0.f, 0.f), -minP.x));
-        b.planes.push_back(Plane(glm::vec3(1.f, 0.f, 0.f), maxP.x));
-        b.planes.push_back(Plane(glm::vec3(0.f, -1.f, 0.f), -minP.y));
-        b.planes.push_back(Plane(glm::vec3(0.f, 1.f, 0.f), maxP.y));
-        b.planes.push_back(Plane(glm::vec3(0.f, 0.f, -1.f), -minP.z));
-        b.planes.push_back(Plane(glm::vec3(0.f, 0.f, 1.f), maxP.z));
-        if (oldTex.size() == 6) b.faceTextures = oldTex;
-        else for (int i = 0; i < 6; ++i) b.faceTextures.push_back(DefaultMaterial());
+    for (auto& brush : brushes_) {
+        if (brush.id != id) continue;
+        AABB bounds = brush.ComputeBounds();
+        if (bounds.IsEmpty()) return;
+        glm::vec3 delta = center - bounds.Center();
+        for (auto& plane : brush.planes) plane.dist += glm::dot(plane.normal, delta);
         return;
     }
 }
-
 void App::MoveEntityTo(uint32_t id, const glm::vec3& pos) {
     for (auto& e : entities_) {
         if (e.id != id) continue;
@@ -1888,213 +1930,146 @@ void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
 
 bool App::UpdateGizmoInteraction() {
     if (activeTool_ != ToolType::Selection || placement_.active) {
-        gizmo_.dragging = false;
-        gizmo_.active = GizmoAxis::None;
-        return false;
-    }
-    const ImGuiIO& io = ImGui::GetIO();
-
-    // Determine the single selected target (brush or entity)
-    glm::vec3 targetOrigin;
-    bool haveTarget = false;
-    bool isBrush = false;
-    uint32_t targetId = 0;
-
-    const auto& sel = selection_.GetSelected();
-    if (sel.size() == 1) {
-        uint32_t id = *sel.begin();
-        for (const auto& b : brushes_) {
-            if (b.id == id) {
-                AABB box = b.ComputeBounds();
-                if (!box.IsEmpty()) { targetOrigin = box.Center(); haveTarget = true; isBrush = true; targetId = id; }
-                break;
-            }
-        }
-        if (!haveTarget) {
-            for (const auto& e : entities_) {
-                if (e.id == id) { targetOrigin = e.origin; haveTarget = true; isBrush = false; targetId = id; break; }
-            }
-        }
-    }
-
-    if (!haveTarget) {
-        gizmo_.dragging = false;
-        gizmo_.active = GizmoAxis::None;
-        return false;
-    }
-
-    // (Re)initialize gizmo when target changes
-    if (!gizmo_.dragging && gizmo_.targetId != targetId) {
         gizmo_ = GizmoState();
-        gizmo_.targetId = targetId;
-        gizmo_.isBrush = isBrush;
-        gizmo_.origin = targetOrigin;
-    }
-
-    Viewport* vp = gizmo_.dragging ? ViewportOfType(gizmo_.view) : HoveredViewport();
-    if (!vp) {
-        if (!gizmo_.dragging) gizmo_.active = GizmoAxis::None;
         return false;
     }
-    glm::vec2 localMouse(io.MousePos.x - vp->screenPos().x, io.MousePos.y - vp->screenPos().y);
-
-    const float axisLen = 64.f;
-    glm::vec3 axes[3] = { {axisLen,0,0}, {0,axisLen,0}, {0,0,axisLen} };
-
-    glm::vec2 sOrigin = ProjectToScreen(targetOrigin, *vp);
-
-    // Detect hover over an axis / rotation ring
-    GizmoAxis hover = GizmoAxis::None;
-    const float threshold = 12.f;
+    const auto& selected = selection_.GetSelected();
+    if (selected.size() != 1) { gizmo_ = GizmoState(); return false; }
+    uint32_t id = *selected.begin();
+    bool brush = false, found = false;
+    glm::vec3 center(0.f);
+    for (const auto& b : brushes_) {
+        if (b.id != id) continue;
+        AABB bounds = b.ComputeBounds();
+        if (!bounds.IsEmpty()) { center = bounds.Center(); brush = true; found = true; }
+        break;
+    }
+    if (!found) for (const auto& e : entities_) {
+        if (e.id == id) { center = e.origin; found = true; break; }
+    }
+    if (!found) { gizmo_ = GizmoState(); return false; }
     if (!gizmo_.dragging) {
-        for (int i = 0; i < 3; ++i) {
-            GizmoAxis axis = static_cast<GizmoAxis>(i + 1);
-            glm::vec3 dir = GizmoAxisDir(axis);
+        gizmo_.targetId = id;
+        gizmo_.isBrush = brush;
+        gizmo_.origin = center;
+        gizmo_.offset = glm::vec3(0.f);
+    }
+    Viewport* vp = gizmo_.dragging ? ViewportOfType(gizmo_.view) : HoveredViewport();
+    if (!vp) return false;
+    const auto& io = ImGui::GetIO();
+    glm::vec2 mouse(io.MousePos.x - vp->screenPos().x, io.MousePos.y - vp->screenPos().y);
+    constexpr float length = 64.f;
+    auto ringPoint = [&](GizmoAxis axis, float angle) {
+        glm::vec3 dir = GizmoAxisDir(axis);
+        glm::vec3 ref = std::abs(dir.z) > 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
+        glm::vec3 u = glm::normalize(glm::cross(dir, ref));
+        glm::vec3 v = glm::cross(dir, u);
+        return ProjectToScreen(gizmo_.origin + length * (u * std::cos(angle) + v * std::sin(angle)), *vp);
+    };
+    if (!gizmo_.dragging && io.MouseDown[0] && !prevLeftDown_ && !io.KeyAlt) {
+        GizmoAxis best = GizmoAxis::None;
+        float bestDistance = 11.f;
+        glm::vec2 origin = ProjectToScreen(center, *vp);
+        for (int i = 1; i <= 3; ++i) {
+            auto axis = static_cast<GizmoAxis>(i);
             if (gizmoMode_ == GizmoMode::Translate) {
-                glm::vec2 sEnd = ProjectToScreen(targetOrigin + axes[i], *vp);
-                if (sOrigin.x < -1e4f || sEnd.x < -1e4f) continue;
+                glm::vec2 end = ProjectToScreen(center + GizmoAxisDir(axis) * length, *vp);
                 float t = 0.f;
-                if (ScreenPointToAxisDistance(sOrigin, sEnd, localMouse, threshold, t)) {
-                    hover = axis;
+                if (glm::length(end - origin) < 8.f) continue;
+                if (ScreenPointToAxisDistance(origin, end, mouse, bestDistance, t) && t > 0.15f) {
+                    bestDistance = glm::length(mouse - (origin + (end - origin) * t));
+                    best = axis;
                 }
             } else {
-                // Rotate mode: hover if mouse is near the rotation ring radius.
-                glm::vec3 worldUp(0.f, 0.f, 1.f);
-                glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
-                if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
-                glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
-                glm::vec2 sT1 = ProjectToScreen(targetOrigin + t1 * axisLen, *vp);
-                glm::vec2 sT2 = ProjectToScreen(targetOrigin + t2 * axisLen, *vp);
-                glm::vec2 r1 = sT1 - sOrigin;
-                glm::vec2 r2 = sT2 - sOrigin;
-                float radius = (glm::length(r1) + glm::length(r2)) * 0.5f;
-                if (radius < 1e-4f) continue;
-                glm::vec2 local = localMouse - sOrigin;
-                float radial = glm::length(local);
-                if (std::abs(radial - radius) < threshold) {
-                    hover = axis;
+                for (int n = 0; n < 48; ++n) {
+                    glm::vec2 a = ringPoint(axis, 6.2831853f * n / 48.f);
+                    glm::vec2 b = ringPoint(axis, 6.2831853f * (n + 1) / 48.f);
+                    float t = 0.f;
+                    if (ScreenPointToAxisDistance(a, b, mouse, bestDistance, t)) {
+                        bestDistance = glm::length(mouse - (a + (b - a) * t));
+                        best = axis;
+                    }
                 }
             }
         }
-    }
-
-    // Start / continue drag
-    if (io.MouseDown[0]) {
-        if (!gizmo_.dragging && hover != GizmoAxis::None) {
+        if (best != GizmoAxis::None) {
             gizmo_.dragging = true;
-            gizmo_.active = hover;
+            gizmo_.active = best;
             gizmo_.view = vp->type();
-            gizmo_.dragStartScreen = localMouse;
-            gizmo_.origin = targetOrigin;   // pivot is the current position
-            gizmo_.offset = glm::vec3(0.f);
+            gizmo_.dragStartScreen = mouse;
+            gizmo_.origin = center;
+        }
+    }
+    if (!gizmo_.dragging) return false;
+    GizmoAxis axis = gizmo_.active;
+    glm::vec3 dir = GizmoAxisDir(axis);
+    uint32_t target = gizmo_.targetId;
+    bool isBrush = gizmo_.isBrush;
+    glm::vec3 pivot = gizmo_.origin;
+    if (gizmoMode_ == GizmoMode::Translate) {
+        glm::vec2 start = ProjectToScreen(pivot, *vp);
+        glm::vec2 end = ProjectToScreen(pivot + dir * length, *vp);
+        glm::vec2 projected = end - start;
+        float squared = glm::dot(projected, projected);
+        if (squared > 1.f) {
+            float distance = glm::dot(mouse - gizmo_.dragStartScreen, projected) / squared * length;
+            gizmo_.offset = dir * distance;
+            glm::vec3 pos = pivot + dir * (std::round(distance / std::max(1, gridSnap_)) * std::max(1, gridSnap_));
+            if (isBrush) MoveBrushTo(target, pos); else MoveEntityTo(target, pos);
         }
     } else {
-        if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
-            if (gizmoMode_ == GizmoMode::Translate) {
-                // Commit the live-previewed move as a single undoable command.
-                glm::vec3 finalPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
-                if (finalPos != gizmo_.origin) {
-                    uint32_t id = gizmo_.targetId;
-                    bool brush = gizmo_.isBrush;
-                    glm::vec3 oldPos = gizmo_.origin;
-                    glm::vec3 newPos = finalPos;
-                    auto apply = [this, id, brush](const glm::vec3& p) {
-                        if (brush) MoveBrushTo(id, p); else MoveEntityTo(id, p);
-                    };
-                    undoStack_.Push(std::make_unique<LambdaCommand<
-                        std::function<void()>,
-                        std::function<void()>>>(
-                        [apply, newPos]() { apply(newPos); },
-                        [apply, oldPos]() { apply(oldPos); },
-                        brush ? "Move Brush" : "Move Entity"));
-                }
-            } else {
-                // Commit rotation as a single undoable command.
-                uint32_t id = gizmo_.targetId;
-                bool brush = gizmo_.isBrush;
-                GizmoAxis axis = gizmo_.active;
-                float angle = gizmo_.offset[(int)axis - 1];
-                if (std::abs(angle) > 0.5f) {
-                    auto apply = [this, id, brush, axis, angle]() {
-                        if (brush) RotateBrush(id, gizmo_.origin, axis, angle);
-                        else RotateEntity(id, axis, angle);
-                    };
-                    // Inverse rotation for undo
-                    auto undo = [this, id, brush, axis, angle]() {
-                        if (brush) RotateBrush(id, gizmo_.origin, axis, -angle);
-                        else RotateEntity(id, axis, -angle);
-                    };
-                    undoStack_.Push(std::make_unique<LambdaCommand<
-                        std::function<void()>,
-                        std::function<void()>>>(
-                        apply, undo,
-                        brush ? "Rotate Brush" : "Rotate Entity"));
-                }
+        glm::vec3 ref = std::abs(dir.z) > 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
+        glm::vec3 u = glm::normalize(glm::cross(dir, ref));
+        glm::vec3 v = glm::cross(dir, u);
+        glm::vec2 o = ProjectToScreen(pivot, *vp);
+        glm::vec2 a = ProjectToScreen(pivot + u * length, *vp) - o;
+        glm::vec2 b = ProjectToScreen(pivot + v * length, *vp) - o;
+        float det = a.x * b.y - a.y * b.x;
+        if (std::abs(det) > 1.f) {
+            auto angleAt = [&](glm::vec2 p) {
+                p -= o;
+                return std::atan2((a.x * p.y - a.y * p.x) / det,
+                                  (p.x * b.y - p.y * b.x) / det);
+            };
+            float angle = glm::degrees(angleAt(mouse) - angleAt(gizmo_.dragStartScreen));
+            while (angle > 180.f) angle -= 360.f;
+            while (angle < -180.f) angle += 360.f;
+            float& previous = gizmo_.offset[static_cast<int>(axis) - 1];
+            float delta = angle - previous;
+            if (isBrush) RotateBrush(target, pivot, axis, delta); else RotateEntity(target, axis, delta);
+            previous = angle;
+        }
+    }
+    if (!io.MouseDown[0]) {
+        if (gizmoMode_ == GizmoMode::Translate) {
+            glm::vec3 end = pivot + dir * (std::round(glm::dot(gizmo_.offset, dir) / std::max(1, gridSnap_)) * std::max(1, gridSnap_));
+            if (glm::length(end - pivot) > 0.001f) {
+                auto apply = [this, target, isBrush](glm::vec3 p) {
+                    if (isBrush) MoveBrushTo(target, p); else MoveEntityTo(target, p);
+                };
+                undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                    [apply, end]() { apply(end); }, [apply, pivot]() { apply(pivot); }, "Move Selection"));
+            }
+        } else {
+            float angle = gizmo_.offset[static_cast<int>(axis) - 1];
+            if (std::abs(angle) > 0.01f) {
+                // Undo the preview before the command executes its first Do().
+                if (isBrush) RotateBrush(target, pivot, axis, -angle);
+                else RotateEntity(target, axis, -angle);
+                auto rotate = [this, target, isBrush, pivot, axis](float amount) {
+                    if (isBrush) RotateBrush(target, pivot, axis, amount);
+                    else RotateEntity(target, axis, amount);
+                };
+                undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                    [rotate, angle]() { rotate(angle); }, [rotate, angle]() { rotate(-angle); }, "Rotate Selection"));
             }
         }
         gizmo_.dragging = false;
         gizmo_.active = GizmoAxis::None;
         return false;
     }
-
-    // Apply transform while dragging
-    if (gizmo_.dragging && gizmo_.active != GizmoAxis::None) {
-        if (gizmoMode_ == GizmoMode::Translate) {
-            glm::vec2 delta = localMouse - gizmo_.dragStartScreen;
-            glm::vec3 dir = GizmoAxisDir(gizmo_.active);
-            glm::vec2 sEnd = ProjectToScreen(targetOrigin + dir * axisLen, *vp);
-            if (sOrigin.x < -1e4f || sEnd.x < -1e4f) return true;
-            glm::vec2 axisVec = sEnd - sOrigin;
-            float screenLen = glm::length(axisVec);
-            if (screenLen < 1e-4f) return true;
-            glm::vec2 axisDir2D = axisVec / screenLen;
-            float dist = glm::dot(delta, axisDir2D);
-            float scale = axisLen / screenLen;
-            gizmo_.offset = dir * (dist * scale);
-
-            glm::vec3 curPos = SnapToGrid(gizmo_.origin + gizmo_.offset);
-            if (isBrush) MoveBrushTo(targetId, curPos);
-            else MoveEntityTo(targetId, curPos);
-        } else {
-            // Rotate mode: compute angle from mouse position around the ring.
-            GizmoAxis axis = gizmo_.active;
-            int comp = (int)axis - 1;
-            glm::vec3 dir = GizmoAxisDir(axis);
-            glm::vec3 worldUp(0.f, 0.f, 1.f);
-            glm::vec3 t1 = glm::normalize(glm::cross(dir, worldUp));
-            if (glm::length(t1) < 1e-4f) t1 = glm::vec3(1.f, 0.f, 0.f);
-            glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
-            glm::vec2 sT1 = ProjectToScreen(targetOrigin + t1 * axisLen, *vp);
-            glm::vec2 sT2 = ProjectToScreen(targetOrigin + t2 * axisLen, *vp);
-            glm::vec2 r1 = sT1 - sOrigin;
-            glm::vec2 r2 = sT2 - sOrigin;
-            float len1 = glm::length(r1), len2 = glm::length(r2);
-            if (len1 < 1e-4f || len2 < 1e-4f) return true;
-            glm::vec2 e1 = r1 / len1, e2 = r2 / len2;
-            glm::vec2 local = localMouse - sOrigin;
-            float u = glm::dot(local, e1);
-            float v = glm::dot(local, e2);
-            float curAngle = glm::degrees(atan2f(v, u));
-
-            glm::vec2 startLocal = gizmo_.dragStartScreen - sOrigin;
-            float su = glm::dot(startLocal, e1);
-            float sv = glm::dot(startLocal, e2);
-            float startAngleComputed = glm::degrees(atan2f(sv, su));
-            // delta with wraparound handling
-            float delta = curAngle - startAngleComputed;
-            while (delta > 180.f) delta -= 360.f;
-            while (delta < -180.f) delta += 360.f;
-            gizmo_.offset[comp] = delta;
-
-            glm::vec3 curOrigin = gizmo_.origin;  // rotation pivot stays at origin
-            if (isBrush) RotateBrush(targetId, curOrigin, axis, delta);
-            else RotateEntity(targetId, axis, delta);
-        }
-    }
-
-    return gizmo_.dragging;
+    return true;
 }
-
 // --- Entity link drag-to-connect (Beginner mode) ---------------------------
 
 // Find the placed entity whose projected origin is closest to the local mouse
@@ -2124,8 +2099,8 @@ bool App::UpdateEntityLinkInteraction() {
     glm::vec2 local(0.f);
     if (hv) local = glm::vec2(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
 
-    if (io.MouseDown[0]) {
-        if (!linkDragging_ && hv) {
+    if (io.MouseDown[0] && io.KeyAlt) {
+        if (io.KeyAlt && !linkDragging_ && !prevLeftDown_ && !gizmo_.dragging && hv) {
             uint32_t src = FindEntityUnderMouse(local, 14.f);
             if (src != 0) {
                 linkDragging_ = true;
@@ -2138,17 +2113,31 @@ bool App::UpdateEntityLinkInteraction() {
         if (linkDragging_) {
             uint32_t dst = hv ? FindEntityUnderMouse(local, 20.f) : 0;
             if (dst != 0 && dst != linkSourceId_) {
-                // Beginner: auto wire common OnTrigger -> Trigger pair
                 IOLink link;
                 link.srcEntityId = linkSourceId_;
-                link.srcOutput = "OnTrigger";
                 link.dstEntityId = dst;
+                link.srcOutput = "OnTrigger";
                 link.dstInput = "Trigger";
-                link.delay = 0.f;
-                link.enabled = true;
-                entityIO_.AddLink(link);
-                fprintf(stderr, "Linked entity #%u.OnTrigger -> #%u.Trigger\n",
-                        linkSourceId_, dst);
+                for (auto& ent : entities_) {
+                    if (ent.id == linkSourceId_) {
+                        if (ent.className.find("button") != std::string::npos) link.srcOutput = "OnPressed";
+                        else if (ent.className == "trigger_multiple") link.srcOutput = "OnStartTouch";
+                        if (const auto* fgd = FindEntity(fgdDoc_, ent.className); fgd && !fgd->outputs.empty())
+                            link.srcOutput = fgd->outputs.front().name;
+                    }
+                    if (ent.id == dst) {
+                        if (ent.targetname.empty()) ent.targetname = ent.className + "_" + std::to_string(ent.id);
+                        if (ent.className.find("door") != std::string::npos) link.dstInput = "Open";
+                        if (const auto* fgd = FindEntity(fgdDoc_, ent.className); fgd && !fgd->inputs.empty() &&
+                            ent.className.find("door") == std::string::npos)
+                            link.dstInput = fgd->inputs.front().name;
+                    }
+                }
+                EntityIO before = entityIO_, after = before;
+                after.AddLink(link);
+                undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                    [this, after]() { entityIO_ = after; },
+                    [this, before]() { entityIO_ = before; }, "Connect Entities"));
             }
             linkDragging_ = false;
             linkSourceId_ = 0;
@@ -2619,112 +2608,71 @@ void App::RenderBrushInViewport(Brush& brush, Viewport& vp) {
 }
 
 void App::DrawBrush2D(Brush& brush, Viewport& vp) {
-    AABB box = brush.ComputeBounds();
-    if (box.IsEmpty()) return;
-    auto corners = box.Corners();
     bool selected = selection_.IsSelected(brush.id);
-
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_DEPTH_TEST);
     glLineWidth(selected ? 2.4f : 1.3f);
-    if (selected) glColor3f(1.0f, 0.65f, 0.15f);
+    if (selected) glColor3f(1.f, 0.65f, 0.15f);
     else glColor3f(0.62f, 0.66f, 0.72f);
     glBegin(GL_LINES);
-    for (auto& e : kBoxEdges) {
-        glVertex3fv(glm::value_ptr(corners[e[0]]));
-        glVertex3fv(glm::value_ptr(corners[e[1]]));
+    for (size_t i = 0; i < brush.planes.size(); ++i) {
+        auto face = brush.FaceVertices(i);
+        for (size_t j = 0; j < face.size(); ++j) {
+            glVertex3fv(glm::value_ptr(face[j]));
+            glVertex3fv(glm::value_ptr(face[(j + 1) % face.size()]));
+        }
     }
     glEnd();
-
-    // Small material colour swatch indicator on the brush's top-left corner
-    // (gives quick visual feedback that textures are assigned)
-    if (selected) {
-        glm::vec3 c = box.Center();
-        glPointSize(4.f);
-        glColor3f(1.f, 0.85f, 0.3f);
-        glBegin(GL_POINTS);
-        glVertex3fv(glm::value_ptr(c));
-        glEnd();
-        glPointSize(1.f);
-    }
+    glEnable(GL_DEPTH_TEST);
 }
 
 void App::DrawBrush3D(Brush& brush, Viewport& vp) {
-    AABB box = brush.ComputeBounds();
-    if (box.IsEmpty()) return;
-    glm::vec3 mn = box.min, mx = box.max;
     bool selected = selection_.IsSelected(brush.id);
-    Viewport::DrawMode mode = vp.drawMode();
-
-    // Face definitions: face index matches plane order (-X, +X, -Y, +Y, -Z, +Z).
-    struct FaceQuad { int fi; glm::vec3 p[4]; };
-    FaceQuad faces[6] = {
-        {0, { {mn.x,mn.y,mn.z}, {mn.x,mn.y,mx.z}, {mn.x,mx.y,mx.z}, {mn.x,mx.y,mn.z} }}, // -X
-        {1, { {mx.x,mn.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mx.y,mx.z}, {mx.x,mn.y,mx.z} }}, // +X
-        {2, { {mn.x,mn.y,mn.z}, {mx.x,mn.y,mn.z}, {mx.x,mn.y,mx.z}, {mn.x,mn.y,mx.z} }}, // -Y
-        {3, { {mx.x,mx.y,mn.z}, {mn.x,mx.y,mn.z}, {mn.x,mx.y,mx.z}, {mx.x,mx.y,mx.z} }}, // +Y
-        {4, { {mn.x,mn.y,mn.z}, {mn.x,mx.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mn.y,mn.z} }}, // -Z
-        {5, { {mn.x,mn.y,mx.z}, {mx.x,mn.y,mx.z}, {mx.x,mx.y,mx.z}, {mn.x,mx.y,mx.z} }}, // +Z
-    };
-    static const float shade[6] = { 0.72f, 0.82f, 0.68f, 0.78f, 0.42f, 1.0f };
-
-    if (mode != Viewport::DrawMode::Wireframe) {
-        glDisable(0x0B44 /*GL_CULL_FACE*/);
-        glEnable(GL_DEPTH_TEST);
-        for (const auto& f : faces) {
-            std::string texName = (f.fi < (int)brush.faceTextures.size()) ? brush.faceTextures[f.fi] : std::string();
-            GLuint glTex = texName.empty() ? 0u : GetTextureGL(texName);
-            float s = shade[f.fi];
-            if (mode == Viewport::DrawMode::Textured && glTex != 0) {
+    auto mode = vp.drawMode();
+    for (size_t i = 0; i < brush.planes.size(); ++i) {
+        auto face = brush.FaceVertices(i);
+        if (face.size() < 3) continue;
+        glm::vec3 n = brush.planes[i].normal;
+        if (mode != Viewport::DrawMode::Wireframe) {
+            GLuint texture = 0;
+            if (mode == Viewport::DrawMode::Textured && i < brush.faceTextures.size())
+                texture = GetTextureGL(brush.faceTextures[i]);
+            float shade = 0.65f + 0.3f * std::max(0.f, n.z);
+            if (texture) {
                 glEnable(GL_TEXTURE_2D);
-                glBindTexture(GL_TEXTURE_2D, glTex);
-                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-                glColor3f(s, s, s);
+                glBindTexture(GL_TEXTURE_2D, texture);
+                glColor3f(shade, shade, shade);
             } else {
                 glDisable(GL_TEXTURE_2D);
-                if (mode == Viewport::DrawMode::Textured) {
-                    // Missing texture: neutral grey fallback
-                    glColor3f(0.52f * s, 0.54f * s, 0.58f * s);
-                } else {
-                    glColor3f(0.58f * s, 0.62f * s, 0.70f * s);
+                glColor3f(0.58f * shade, 0.62f * shade, 0.70f * shade);
+            }
+            glBegin(GL_TRIANGLES);
+            for (size_t j = 1; j + 1 < face.size(); ++j) {
+                for (size_t k : {size_t(0), j, j + 1}) {
+                    const auto& p = face[k];
+                    glm::vec3 a = glm::abs(n);
+                    if (a.x > a.y && a.x > a.z) glTexCoord2f(p.y / 64.f, p.z / 64.f);
+                    else if (a.y > a.z) glTexCoord2f(p.x / 64.f, p.z / 64.f);
+                    else glTexCoord2f(p.x / 64.f, p.y / 64.f);
+                    glVertex3fv(glm::value_ptr(p));
                 }
             }
-            glBegin(GL_QUADS);
-            for (int v = 0; v < 4; ++v) {
-                const glm::vec3& p = f.p[v];
-                if (mode == Viewport::DrawMode::Textured && glTex != 0) {
-                    float u, vv;
-                    if (f.fi <= 1) { u = p.y / 64.f; vv = p.z / 64.f; }
-                    else if (f.fi <= 3) { u = p.x / 64.f; vv = p.z / 64.f; }
-                    else { u = p.x / 64.f; vv = p.y / 64.f; }
-                    glTexCoord2f(u, vv);
-                }
-                glVertex3f(p.x, p.y, p.z);
+            glEnd();
+            glDisable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        if (selected || mode == Viewport::DrawMode::Wireframe) {
+            glColor3f(selected ? 1.f : 0.75f, selected ? 0.65f : 0.80f, selected ? 0.15f : 0.88f);
+            glLineWidth(selected ? 2.4f : 1.2f);
+            glBegin(GL_LINES);
+            for (size_t j = 0; j < face.size(); ++j) {
+                glVertex3fv(glm::value_ptr(face[j]));
+                glVertex3fv(glm::value_ptr(face[(j + 1) % face.size()]));
             }
             glEnd();
         }
-        glDisable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-
-    // Edges: always in wireframe mode; in textured/shaded mode only for selected brushes
-    if (mode == Viewport::DrawMode::Wireframe || selected) {
-        auto corners = box.Corners();
-        bool wireOnly = (mode == Viewport::DrawMode::Wireframe);
-        if (wireOnly) glDisable(GL_DEPTH_TEST);
-        glLineWidth(selected ? 2.4f : 1.2f);
-        if (selected) glColor3f(1.0f, 0.65f, 0.15f);
-        else if (wireOnly) glColor3f(0.75f, 0.80f, 0.88f);
-        else glColor3f(0.15f, 0.15f, 0.15f);
-        glBegin(GL_LINES);
-        for (auto& e : kBoxEdges) {
-            glVertex3fv(glm::value_ptr(corners[e[0]]));
-            glVertex3fv(glm::value_ptr(corners[e[1]]));
-        }
-        glEnd();
     }
 }
-
 void App::DrawEntity(Viewport& vp, const PlacedEntity& ent) {
     bool selected = selection_.IsSelected(ent.id);
     glm::vec3 o = ent.origin;
@@ -2968,7 +2916,7 @@ void App::RenderViewports() {
 
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
-    ImGui::SetNextWindowSize(viewport->WorkSize);
+    ImGui::SetNextWindowSize(ImVec2(viewport->WorkSize.x, std::max(1.f, viewport->WorkSize.y - 22.f)));
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
@@ -2976,7 +2924,7 @@ void App::RenderViewports() {
     ImGui::Begin("DockSpace", &dockspaceOpen, dockspace_flags);
     ImGui::PopStyleVar(3);
 
-    ImGuiID dock_id = ImGui::GetID("MyDockSpace");
+    ImGuiID dock_id = ImGui::GetID("EasyHammerDockSpaceV2");
 
     // Build the default docking layout once (2x2 viewports, Tools left, Sidebar right)
     if (ImGui::DockBuilderGetNode(dock_id) == nullptr) {
@@ -2992,8 +2940,8 @@ void App::RenderViewports() {
         ImGuiID topDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Up, 0.5f, nullptr, &center);
         dockTop_ = ImGui::DockBuilderSplitNode(topDock, ImGuiDir_Right, 0.5f, nullptr, &topDock);
         dock3D_ = topDock;
-        dockFront_ = center;
         dockSide_ = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
+        dockFront_ = center;
 
         ImGui::DockBuilderDockWindow("Tools", dockLeft_);
         ImGui::DockBuilderDockWindow("Sidebar", dockRight_);
@@ -3022,11 +2970,11 @@ void App::RenderViewports() {
     // and Sidebar stays right (like Hammer).  Only apply when dock IDs are
     // valid (non-zero) to avoid ImGui docking asserts/crashes.
     if (dockLeft_ != 0) {
-        ImGui::SetNextWindowDockID(dockLeft_, ImGuiCond_Always);
+        ImGui::SetNextWindowDockID(dockLeft_, ImGuiCond_FirstUseEver);
     }
     RenderToolPalette();
     if (dockRight_ != 0) {
-        ImGui::SetNextWindowDockID(dockRight_, ImGuiCond_Always);
+        ImGui::SetNextWindowDockID(dockRight_, ImGuiCond_FirstUseEver);
     }
     RenderRightSidebar();
 
@@ -3159,49 +3107,41 @@ void App::RenderCompileDialog() {
 }
 
 void App::RenderRightSidebar() {
-    ImGui::Begin("Sidebar");
+    if (!ImGui::Begin("Sidebar")) { ImGui::End(); return; }
+    ImGui::TextUnformatted("Properties");
+    ImGui::Separator();
+    if (selection_.Count() == 0) ImGui::TextDisabled("Select an object to edit it.");
+    RenderEntityProperties();
 
-    ImGui::Text("Textures");
-    ImGui::Separator();
-    RenderAssetBrowser();
-
-    ImGui::Separator();
-    ImGui::Text("VisGroups");
-    ImGui::Separator();
-    ImGui::TextWrapped("(visgroups - Milestone 2)");
-    ImGui::Spacing();
-
-    ImGui::Separator();
-    ImGui::Text("Properties");
-    ImGui::Separator();
-    ImGui::Text("Editor Mode:");
-    const char* modeName = (editorMode_ == EditorMode::Beginner) ? "Beginner" : "Advanced";
-    ImGui::Text("%s", modeName);
-    if (ImGui::Button("Toggle Mode")) {
-        setEditorMode(editorMode_ == EditorMode::Beginner ? EditorMode::Advanced : EditorMode::Beginner);
+    if (entityPropertiesRequested_) {
+        ImGui::OpenPopup("Entity properties");
+        entityPropertiesRequested_ = false;
+    }
+    if (ImGui::IsPopupOpen("Entity properties")) {
+        ImGui::SetNextWindowSize(ImVec2(360.f, 0.f), ImGuiCond_Appearing);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(360.f, 0.f),
+            ImVec2(360.f, std::max(200.f, ImGui::GetMainViewport()->WorkSize.y - 30.f)));
+    }
+    if (ImGui::BeginPopup("Entity properties")) {
+        RenderEntityProperties();
+        ImGui::EndPopup();
     }
 
-    ImGui::Spacing();
-    size_t selBrushes = 0, selEnts = 0;
-    for (uint32_t id : selection_.GetSelected()) {
-        bool isBrush = false;
-        for (const auto& b : brushes_) { if (b.id == id) { isBrush = true; break; } }
-        if (isBrush) selBrushes++; else selEnts++;
+    ImGui::Separator();
+    if (ImGui::CollapsingHeader("Assets")) RenderAssetBrowser();
+    if (ImGui::CollapsingHeader("Editor settings")) {
+        ImGui::Text("Mode: %s", editorMode_ == EditorMode::Beginner ? "Beginner" : "Advanced");
+        if (ImGui::Button("Toggle mode"))
+            setEditorMode(editorMode_ == EditorMode::Beginner ? EditorMode::Advanced : EditorMode::Beginner);
+        ImGui::Text("Brushes: %zu", brushes_.size());
+        ImGui::Text("Entities: %zu", entities_.size());
+        ImGui::Text("Connections: %zu", entityIO_.links().size());
+        ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
+        ImGui::Text("Redo: %s", undoStack_.RedoName().empty() ? "-" : undoStack_.RedoName().c_str());
     }
-    ImGui::Text("Selection: %zu brush(es), %zu entity(ies)", selBrushes, selEnts);
-    ImGui::Text("Brushes: %zu", brushes_.size());
-    ImGui::Text("I/O Links: %zu", entityIO_.links().size());
-    ImGui::Text("Undo: %s", undoStack_.UndoName().empty() ? "-" : undoStack_.UndoName().c_str());
-    ImGui::Text("Redo: %s", undoStack_.RedoName().empty() ? "-" : undoStack_.RedoName().c_str());
-
-    if (!selectedEntityClass_.empty()) {
-        ImGui::Separator();
-        ImGui::Text("Entity: %s", selectedEntityClass_.c_str());
-        if (ImGui::Button("Place Entity at Origin")) {
-            PlaceEntityAt(glm::vec3(0.f, 0.f, 0.f), selectedEntityClass_);
-        }
-    }
-
+    ImGui::End();
+}
+void App::RenderEntityProperties() {
     // --- Entity properties (SmartEdit vs Raw KeyValues) ---
     if (selectedEntityId_ != 0) {
         ImGui::Separator();
@@ -3212,6 +3152,9 @@ void App::RenderRightSidebar() {
             if (e.id == selectedEntityId_) { selEnt = &e; break; }
         }
         if (selEnt) {
+            char name[256] = "";
+            snprintf(name, sizeof(name), "%s", selEnt->targetname.c_str());
+            if (ImGui::InputText("Target name", name, sizeof(name))) selEnt->targetname = name;
             ImGui::Text("Class: %s", selEnt->className.c_str());
             ImGui::SameLine();
             const char* mode = entitySmartEdit_ ? "SmartEdit" : "Raw KeyValues";
@@ -3219,39 +3162,28 @@ void App::RenderRightSidebar() {
                 entitySmartEdit_ = !entitySmartEdit_;
             }
 
-            // Class selector: change what this entity is (blank -> door,
-            // portal gun, player spawn, ...). Populated from the loaded FGD.
-            if (fgdLoaded_ && !fgdDoc_.entities.empty()) {
-                static std::string entClassItems;
-                entClassItems.clear();
-                int classIdx = -1;
-                int i = 0;
-                for (const auto& ent2 : fgdDoc_.entities) {
-                    entClassItems += ent2.classType;
-                    entClassItems += '\0';
-                    if (ent2.classType == selEnt->className) classIdx = i;
-                    ++i;
+            ImGui::SetNextItemWidth(-1.f);
+            if (ImGui::BeginCombo("##entityclass", selEnt->className.c_str())) {
+                static const char* presets[] = {
+                    "info_null", "info_player_start", "prop_weighted_cube", "prop_floor_button",
+                    "prop_button", "prop_testchamber_door", "prop_door_rotating",
+                    "trigger_multiple", "trigger_catapult", "prop_portal", "weapon_portalgun"
+                };
+                auto choose = [&](const std::string& name) {
+                    if (ImGui::Selectable(name.c_str(), name == selEnt->className))
+                        ChangeEntityClass(selectedEntityId_, name);
+                };
+                for (const char* name : presets) choose(name);
+                if (fgdLoaded_) {
+                    ImGui::Separator();
+                    for (const auto& entry : fgdDoc_.entities) choose(entry.classType);
                 }
-                if (!entClassItems.empty()) entClassItems.pop_back();  // drop trailing \0
-                ImGui::SetNextItemWidth(-1.f);
-                if (ImGui::Combo("##entityclass", &classIdx, entClassItems.c_str())) {
-                    if (classIdx >= 0) {
-                        int j = 0;
-                        for (const auto& ent2 : fgdDoc_.entities) {
-                            if (j == classIdx) {
-                                ChangeEntityClass(selectedEntityId_, ent2.classType);
-                                break;
-                            }
-                            ++j;
-                        }
-                    }
-                }
-                ImGui::TextDisabled("Right-click any entity to set its class");
+                ImGui::EndCombo();
             }
-
+            RenderConnections(selEnt->id);
             auto& kvs = entityKeyValues_[selectedEntityId_];
 
-            if (entitySmartEdit_ && fgdLoaded_) {
+            if (entitySmartEdit_ && fgdLoaded_ && FindEntity(fgdDoc_, selEnt->className)) {
                 // SmartEdit: show FGD fields with display names & defaults
                 if (const FGDEntity* fgdEnt = FindEntity(fgdDoc_, selEnt->className)) {
                     ImGui::TextWrapped("SmartEdit fields:");
@@ -3274,9 +3206,8 @@ void App::RenderRightSidebar() {
                             }
                             if (!found) kvs.emplace_back(f.name, buf);
                         }
-                        if (!f.description.empty()) {
-                            ImGui::SameLine();
-                            ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.f), "(%s)", f.description.c_str());
+                        if (!f.description.empty() && ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", f.description.c_str());
                         }
                     }
                 }
@@ -3307,7 +3238,7 @@ void App::RenderRightSidebar() {
                     kv.first = kb;
                     kv.second = vb;
                     ImGui::SameLine();
-                    if (ImGui::Button("X")) { kvs.erase(kvs.begin() + i); continue; }
+                    if (ImGui::Button("X")) { kvs.erase(kvs.begin() + i); ImGui::PopID(); continue; }
                     ImGui::PopID();
                     ++i;
                 }
@@ -3315,13 +3246,132 @@ void App::RenderRightSidebar() {
         }
     }
 
-    ImGui::End();
+}
+
+void App::RenderConnections(uint32_t sourceId) {
+    auto findEntity = [this](uint32_t id) -> PlacedEntity* {
+        for (auto& e : entities_) if (e.id == id) return &e;
+        return nullptr;
+    };
+    PlacedEntity* source = findEntity(sourceId);
+    if (!source) return;
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Connections");
+    ImGui::TextWrapped("Choose an event, a destination, and an action.");
+    for (size_t i = 0; i < entityIO_.links().size(); ++i) {
+        const auto link = entityIO_.links()[i];
+        if (link.srcEntityId != sourceId) continue;
+        const auto* dest = findEntity(link.dstEntityId);
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::TextWrapped("%s → %s: %s", link.srcOutput.c_str(),
+            dest ? dest->targetname.c_str() : link.externalTarget.c_str(), link.dstInput.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) {
+            EntityIO before = entityIO_;
+            EntityIO after = before;
+            after.RemoveLink(i);
+            undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+                [this, after]() { entityIO_ = after; },
+                [this, before]() { entityIO_ = before; }, "Remove Connection"));
+            ImGui::PopID();
+            break;
+        }
+        ImGui::PopID();
+    }
+
+    static uint32_t editingSource = 0, targetId = 0;
+    static std::string editingClass;
+    static char output[128] = "", input[128] = "", parameter[128] = "";
+    static float delay = 0.f;
+    if (editingSource != sourceId || editingClass != source->className) {
+        editingSource = sourceId;
+        editingClass = source->className;
+        targetId = 0;
+        parameter[0] = 0;
+        delay = 0.f;
+        const char* initial = source->className.find("button") != std::string::npos ? "OnPressed" :
+            source->className == "trigger_multiple" ? "OnStartTouch" : "OnTrigger";
+        snprintf(output, sizeof(output), "%s", initial);
+        snprintf(input, sizeof(input), "%s", "Open");
+    }
+    auto chooseEvent = [](const char* label, char* buffer, size_t capacity,
+                          const std::vector<std::string>& choices) {
+        ImGui::SetNextItemWidth(-1.f);
+        if (ImGui::BeginCombo(label, buffer[0] ? buffer : "Choose")) {
+            for (const auto& choice : choices) {
+                if (ImGui::Selectable(choice.c_str(), choice == buffer))
+                    snprintf(buffer, capacity, "%s", choice.c_str());
+            }
+            ImGui::EndCombo();
+        }
+    };
+    std::vector<std::string> outputs = {"OnPressed", "OnUnPressed", "OnStartTouch", "OnEndTouch", "OnTrigger"};
+    if (const auto* fgd = FindEntity(fgdDoc_, source->className); fgd && !fgd->outputs.empty()) {
+        outputs.clear();
+        for (const auto& io : fgd->outputs) outputs.push_back(io.name);
+    }
+    ImGui::TextUnformatted("When");
+    chooseEvent("##output", output, sizeof(output), outputs);
+    ImGui::TextUnformatted("Send to");
+    const auto* currentTarget = findEntity(targetId);
+    ImGui::SetNextItemWidth(-1.f);
+    if (ImGui::BeginCombo("##target", currentTarget ? currentTarget->targetname.c_str() : "Choose entity")) {
+        for (const auto& e : entities_) {
+            if (e.id == sourceId) continue;
+            std::string label = e.targetname.empty() ? e.className + " #" + std::to_string(e.id) : e.targetname;
+            if (ImGui::Selectable(label.c_str(), targetId == e.id)) {
+                targetId = e.id;
+                snprintf(input, sizeof(input), "%s",
+                    e.className.find("door") != std::string::npos ? "Open" : "Trigger");
+            }
+        }
+        ImGui::EndCombo();
+    }
+    std::vector<std::string> inputs = {"Open", "Close", "Trigger", "Enable", "Disable", "Toggle"};
+    if (const auto* target = findEntity(targetId)) {
+        if (const auto* fgd = FindEntity(fgdDoc_, target->className); fgd && !fgd->inputs.empty()) {
+            inputs.clear();
+            for (const auto& io : fgd->inputs) inputs.push_back(io.name);
+        }
+    }
+    ImGui::TextUnformatted("Action");
+    chooseEvent("##input", input, sizeof(input), inputs);
+    if (ImGui::TreeNode("Advanced connection settings")) {
+        ImGui::InputText("Event name", output, sizeof(output));
+        ImGui::InputText("Action name", input, sizeof(input));
+        ImGui::InputText("Parameter", parameter, sizeof(parameter));
+        ImGui::DragFloat("Delay", &delay, 0.1f, 0.f, 60.f);
+        ImGui::TreePop();
+    }
+    ImGui::BeginDisabled(!findEntity(targetId) || !output[0] || !input[0]);
+    if (ImGui::Button("Add connection")) {
+        auto* target = findEntity(targetId);
+        if (target->targetname.empty()) target->targetname = target->className + "_" + std::to_string(target->id);
+        IOLink link;
+        link.srcEntityId = sourceId;
+        link.srcOutput = output;
+        link.dstEntityId = targetId;
+        link.dstInput = input;
+        link.parameter = parameter;
+        link.delay = delay;
+        EntityIO before = entityIO_;
+        EntityIO after = before;
+        after.AddLink(link);
+        undoStack_.Push(std::make_unique<LambdaCommand<std::function<void()>, std::function<void()>>>(
+            [this, after]() { entityIO_ = after; },
+            [this, before]() { entityIO_ = before; }, "Add Connection"));
+    }
+    ImGui::EndDisabled();
 }
 
 void App::RenderStatusBar() {
-    ImGui::SetNextWindowPos(ImVec2(0, ImGui::GetIO().DisplaySize.y - 22), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x, 22), ImGuiCond_Always);
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+    ImGuiViewport* main = ImGui::GetMainViewport();
+    ImGui::SetNextWindowViewport(main->ID);
+    ImGui::SetNextWindowPos(ImVec2(main->Pos.x, main->Pos.y + main->Size.y - 22.f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(main->Size.x, 22.f), ImGuiCond_Always);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                              ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
@@ -3532,7 +3582,7 @@ bool App::LoadVMF(const std::filesystem::path& path) {
             }
             glm::vec3 a, b, c;
             if (!ParsePlaneTriple(planeStr, a, b, c)) continue;
-            glm::vec3 n = glm::cross(b - a, c - a);
+            glm::vec3 n = glm::cross(c - a, b - a);
             if (glm::length(n) < 1e-8f) continue;
             n = glm::normalize(n);
             float d = glm::dot(n, a);
@@ -3558,13 +3608,25 @@ bool App::LoadVMF(const std::filesystem::path& path) {
         nextId++;
     }
 
-    for (const auto& entElem : FindChildren(*world, "entity")) {
+    std::vector<const KVElement*> entityElements = FindChildren(*world, "entity");
+    for (const auto& root : doc.root) if (root.key == "entity") entityElements.push_back(&root);
+    std::vector<IOLink> pendingLinks;
+    for (const auto& entElem : entityElements) {
         PlacedEntity ent;
         ent.id = nextId++;
         std::string originStr;
         bool hasOrigin = false;
         auto& kvs = entityKeyValues_[ent.id];
         for (const auto& kv : entElem->children) {
+            if (kv.key == "connections") {
+                for (const auto& output : kv.children) {
+                    IOLink link;
+                    link.srcEntityId = ent.id;
+                    link.srcOutput = output.key;
+                    if (DecodeConnection(output.value, link)) pendingLinks.push_back(std::move(link));
+                }
+                continue;
+            }
             kvs.emplace_back(kv.key, kv.value);
             if (kv.key == "classname") ent.className = kv.value;
             else if (kv.key == "targetname") ent.targetname = kv.value;
@@ -3585,6 +3647,12 @@ bool App::LoadVMF(const std::filesystem::path& path) {
         entities_.push_back(std::move(ent));
     }
 
+    for (auto& link : pendingLinks) {
+        for (const auto& ent : entities_) {
+            if (ent.targetname == link.externalTarget) { link.dstEntityId = ent.id; break; }
+        }
+        entityIO_.AddLink(link);
+    }
     nextBrushId_ = nextId;
     maxId = nextId;
     (void)maxId;
@@ -3597,127 +3665,68 @@ bool App::SaveVMF(const std::filesystem::path& path) {
     KVDocument doc;
 
     KVElement worldElem("world", "");
+    worldElem.children.emplace_back("id", std::to_string(nextBrushId_));
+    worldElem.children.emplace_back("classname", "worldspawn");
     worldElem.children.emplace_back("mapversion", "100");
     worldElem.children.emplace_back("worldlight", "0");
     worldElem.children.emplace_back("skybox", "sky_dust/01");
     worldElem.children.emplace_back("clipnode", "0");
 
+    uint32_t sideId = nextBrushId_ + 1;
     for (const auto& brush : brushes_) {
         KVElement solid("solid", "");
         solid.children.emplace_back("id", std::to_string(brush.id));
-
-        AABB box = brush.ComputeBounds();
-        if (box.IsEmpty()) continue;
-        glm::vec3 mn = box.min, mx = box.max;
-
-        // Quad corners in CCW order viewed from outside (matches DrawBrush3D).
-        // VMF plane points are clockwise viewed from outside, so write (p0, p2, p1).
-        struct FaceDef { int fi; glm::vec3 p[4]; };
-        FaceDef faces[6] = {
-            {0, { {mn.x,mn.y,mn.z}, {mn.x,mn.y,mx.z}, {mn.x,mx.y,mx.z}, {mn.x,mx.y,mn.z} }}, // -X
-            {1, { {mx.x,mn.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mx.y,mx.z}, {mx.x,mn.y,mx.z} }}, // +X
-            {2, { {mn.x,mn.y,mn.z}, {mx.x,mn.y,mn.z}, {mx.x,mn.y,mx.z}, {mn.x,mn.y,mx.z} }}, // -Y
-            {3, { {mx.x,mx.y,mn.z}, {mn.x,mx.y,mn.z}, {mn.x,mx.y,mx.z}, {mx.x,mx.y,mx.z} }}, // +Y
-            {4, { {mn.x,mn.y,mn.z}, {mn.x,mx.y,mn.z}, {mx.x,mx.y,mn.z}, {mx.x,mn.y,mn.z} }}, // -Z
-            {5, { {mn.x,mn.y,mx.z}, {mx.x,mn.y,mx.z}, {mx.x,mx.y,mx.z}, {mn.x,mx.y,mx.z} }}, // +Z
-        };
-
-        auto planeTriple = [](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
-            char buf[256];
-            snprintf(buf, sizeof(buf), "(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
-                     a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
-            return std::string(buf);
-        };
-
-        int sideIdx = 0;
-        for (const auto& f : faces) {
-            std::string planeBuf = planeTriple(f.p[0], f.p[2], f.p[1]);
-            std::string material = (f.fi < (int)brush.faceTextures.size() && !brush.faceTextures[f.fi].empty())
-                                       ? brush.faceTextures[f.fi] : DefaultMaterial();
-            KVElement side("side", planeBuf);
-            side.children.emplace_back("id", std::to_string(sideIdx++));
-            side.children.emplace_back("plane", planeBuf);
-            side.children.emplace_back("material", material);
-            // Tangent axes matching our face orientation
-            if (f.fi <= 1) {
-                side.children.emplace_back("uaxis", "[0 1 0 0] 0.25");
-                side.children.emplace_back("vaxis", "[0 0 1 0] 0.25");
-            } else if (f.fi <= 3) {
-                side.children.emplace_back("uaxis", "[1 0 0 0] 0.25");
-                side.children.emplace_back("vaxis", "[0 0 1 0] 0.25");
-            } else {
-                side.children.emplace_back("uaxis", "[1 0 0 0] 0.25");
-                side.children.emplace_back("vaxis", "[0 1 0 0] 0.25");
-            }
+        for (size_t i = 0; i < brush.planes.size(); ++i) {
+            auto face = brush.FaceVertices(i);
+            if (face.size() < 3) continue;
+            const auto& a = face[0];
+            const auto& b = face[2];
+            const auto& c = face[1];
+            char plane[256];
+            snprintf(plane, sizeof(plane), "(%.4f %.4f %.4f) (%.4f %.4f %.4f) (%.4f %.4f %.4f)",
+                a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z);
+            KVElement side("side", "");
+            side.children.emplace_back("id", std::to_string(sideId++));
+            side.children.emplace_back("plane", plane);
+            side.children.emplace_back("material", i < brush.faceTextures.size() && !brush.faceTextures[i].empty()
+                ? brush.faceTextures[i] : DefaultMaterial());
+            glm::vec3 n = glm::abs(brush.planes[i].normal);
+            side.children.emplace_back("uaxis", n.x > n.y && n.x > n.z ? "[0 1 0 0] 0.25" : "[1 0 0 0] 0.25");
+            side.children.emplace_back("vaxis", n.z >= n.x && n.z >= n.y ? "[0 1 0 0] 0.25" : "[0 0 1 0] 0.25");
             side.children.emplace_back("rotation", "0");
             side.children.emplace_back("lightmapscale", "16");
             side.children.emplace_back("smoothing", "0");
             solid.children.push_back(std::move(side));
         }
-
         worldElem.children.push_back(std::move(solid));
     }
-
-    // Save entities
-    for (const auto& ent : entities_) {
-        KVElement entElem("entity", "");
-        std::set<std::string> written;
-        auto writeKv = [&](const std::string& k, const std::string& v) {
-            entElem.children.emplace_back(k, v);
-            written.insert(k);
-        };
-        writeKv("id", std::to_string(ent.id));
-        writeKv("classname", ent.className);
-        if (!ent.targetname.empty()) writeKv("targetname", ent.targetname);
-        char originBuf[128];
-        snprintf(originBuf, sizeof(originBuf), "%.2f %.2f %.2f",
-                 ent.origin.x, ent.origin.y, ent.origin.z);
-        writeKv("origin", originBuf);
-
-        auto it = entityKeyValues_.find(ent.id);
-        if (it != entityKeyValues_.end()) {
-            for (const auto& kv : it->second) {
-                if (kv.first.empty() || written.count(kv.first)) continue;
-                if (kv.first == "id" || kv.first == "classname" || kv.first == "targetname" || kv.first == "origin") continue;
-                writeKv(kv.first, kv.second);
-            }
-        }
-        worldElem.children.push_back(std::move(entElem));
-    }
-
-    // Also persist entity I/O links
-    for (const auto& link : entityIO_.links()) {
-        KVElement conn("connections", "");
-        // Find entity targetnames
-        std::string srcName, dstName;
-        for (const auto& e : entities_) {
-            if (e.id == link.srcEntityId) srcName = e.targetname;
-            if (e.id == link.dstEntityId) dstName = e.targetname;
-        }
-        if (srcName.empty() || dstName.empty()) continue;
-        char buf[512];
-        snprintf(buf, sizeof(buf), "%s,%s,%s,%s,%s,%s",
-                 link.srcOutput.c_str(), dstName.c_str(), link.dstInput.c_str(),
-                 link.srcOutput.c_str(), "", link.dstInput.c_str());
-        // Store output name on the source entity instead (simplified)
-        for (auto& elem : worldElem.children) {
-            if (elem.key != "entity") continue;
-            const KVElement* cn = FindChild(elem, "classname");
-            const KVElement* tn = FindChild(elem, "targetname");
-            if (cn && tn && tn->value == srcName) {
-                char cbuf[256];
-                snprintf(cbuf, sizeof(cbuf), "%s,%s,%s,%.2f,%d",
-                         link.srcOutput.c_str(), dstName.c_str(), link.dstInput.c_str(),
-                         link.delay, link.enabled ? 1 : 0);
-                elem.children.emplace_back("connections", cbuf);
-                break;
-            }
-        }
-        (void)buf;
-    }
-
     doc.root.push_back(std::move(worldElem));
 
+    for (const auto& ent : entities_) {
+        KVElement elem("entity", "");
+        elem.children.emplace_back("id", std::to_string(ent.id));
+        elem.children.emplace_back("classname", ent.className);
+        if (!ent.targetname.empty()) elem.children.emplace_back("targetname", ent.targetname);
+        char origin[128];
+        snprintf(origin, sizeof(origin), "%.2f %.2f %.2f", ent.origin.x, ent.origin.y, ent.origin.z);
+        elem.children.emplace_back("origin", origin);
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end()) {
+            for (const auto& kv : it->second) {
+                if (kv.first.empty() || kv.first == "id" || kv.first == "classname" ||
+                    kv.first == "targetname" || kv.first == "origin" || kv.first == "connections") continue;
+                elem.children.emplace_back(kv.first, kv.second);
+            }
+        }
+        KVElement connections("connections", "");
+        for (const auto& link : entityIO_.links()) {
+            if (link.srcEntityId != ent.id || !link.enabled) continue;
+            std::string target = link.externalTarget;
+            for (const auto& dest : entities_) if (dest.id == link.dstEntityId) target = dest.targetname;
+            if (!target.empty()) connections.children.emplace_back(link.srcOutput, EncodeConnection(link, target));
+        }
+        if (!connections.children.empty()) elem.children.push_back(std::move(connections));
+        doc.root.push_back(std::move(elem));
+    }
     return ::SaveVMF(path, doc);
 }
 
@@ -3731,8 +3740,7 @@ void App::Run() {
 
         RenderTopBar();
         RenderViewports();
-        RenderToolPalette();
-        RenderRightSidebar();
+        UpdateInteractions();
         RenderStatusBar();
         RenderCompileDialog();
         RenderTextureApplier();

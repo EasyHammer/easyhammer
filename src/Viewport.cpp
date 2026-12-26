@@ -100,7 +100,7 @@ void Viewport::ZoomAt(const glm::vec2& localMouse, float wheel) {
 void Viewport::HandleInput() {
     if (!hovered_) return;
     ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) return;
+    if (io.WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
 
     glm::vec2 local(io.MousePos.x - screenPos_.x, io.MousePos.y - screenPos_.y);
 
@@ -362,10 +362,17 @@ void Viewport::RenderUI(const std::function<void(Viewport&)>& sceneDraw,
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.2f, 0.2f, 0.2f, 1.0f));
 
-    ImGui::Begin(name_, nullptr,
+    bool visible = ImGui::Begin(name_, nullptr,
                  ImGuiWindowFlags_NoCollapse |
                  ImGuiWindowFlags_NoScrollbar |
                  ImGuiWindowFlags_NoScrollWithMouse);
+    if (!visible) {
+        hovered_ = false;
+        ImGui::End();
+        ImGui::PopStyleColor(5);
+        ImGui::PopStyleVar(10);
+        return;
+    }
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
     int w = (int)avail.x;
@@ -398,8 +405,11 @@ void Viewport::RenderUI(const std::function<void(Viewport&)>& sceneDraw,
     }
 
     // Show the FBO texture inside the viewport window (flipped vertically for ImGui)
-    ImGui::Image((ImTextureID)(intptr_t)fboTex_, ImVec2((float)w, (float)imgH), ImVec2(0, 1), ImVec2(1, 0));
-    hovered_ = ImGui::IsItemHovered();
+    // An interactive item keeps viewport clicks from starting an ImGui window move.
+    ImGui::InvisibleButton("##scene", ImVec2((float)std::max(1, w), (float)imgH));
+    hovered_ = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+    ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)fboTex_, screenPos_,
+        ImVec2(screenPos_.x + w, screenPos_.y + imgH), ImVec2(0, 1), ImVec2(1, 0));
     contentSize_ = ImVec2((float)w, (float)imgH);
     if (overlayDraw) overlayDraw(*this);
     HandleInput();

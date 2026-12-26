@@ -1,4 +1,5 @@
 #include "test_planes.cpp"
+#include "test_editor.cpp"
 #include "test_vmf.cpp"
 #include "test_pointfile.cpp"
 
@@ -23,6 +24,10 @@ int main() {
     printf("\n=== Pointfile Tests ===\n");
     if (!test_pointfile_parse()) { printf("FAIL: pointfile_parse\n"); failed++; }
     if (!test_pointfile_empty()) { printf("FAIL: pointfile_empty\n"); failed++; }
+
+    printf("\n=== Editor Tests ===\n");
+    if (!test_connection_roundtrip()) failed++;
+    if (!test_rotated_brush()) failed++;
 
     printf("\n=== Results: %d failed ===\n", failed);
     return failed ? 1 : 0;

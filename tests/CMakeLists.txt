@@ -35,12 +35,10 @@ FetchContent_Populate(glm)
 
 add_executable(eh_tests
   test_main.cpp
-  test_planes.cpp
-  test_vmf.cpp
-  test_pointfile.cpp
   ../src/VMF.cpp
   ../src/Brush.cpp
   ../src/Pointfile.cpp
+  ../src/EntityIO.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/FS.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/String.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/parser/Text.cpp
@@ -50,9 +48,6 @@ add_executable(eh_tests
 target_include_directories(eh_tests PRIVATE
   ${CMAKE_SOURCE_DIR}/../include
   ${kvpp_SOURCE_DIR}/include
-  ${kvpp_SOURCE_DIR}/include/sourcepp
-  ${kvpp_SOURCE_DIR}/include/sourcepp/parser
-  ${kvpp_SOURCE_DIR}/include/kvpp
   ${kvpp_SOURCE_DIR}/ext/half/include
   ${glm_SOURCE_DIR}
   ${bufferstream_SOURCE_DIR}
@@ -60,7 +55,11 @@ target_include_directories(eh_tests PRIVATE
 )
 
 target_compile_features(eh_tests PRIVATE cxx_std_20)
-target_compile_options(eh_tests PRIVATE -include filesystem)
+if(MSVC)
+  target_compile_options(eh_tests PRIVATE /FIEasyHammer/force_include.h)
+else()
+  target_compile_options(eh_tests PRIVATE -include EasyHammer/force_include.h)
+endif()
 
 include(CTest)
 add_test(NAME eh_tests COMMAND eh_tests)

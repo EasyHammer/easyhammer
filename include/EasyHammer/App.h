@@ -105,10 +105,13 @@ public:
 
 private:
     void ProcessInput();
+    void UpdateInteractions();
     void RenderDockLayout();
     void RenderTopBar();
     void RenderToolPalette();
     void RenderRightSidebar();
+    void RenderEntityProperties();
+    void RenderConnections(uint32_t sourceId);
     void RenderStatusBar();
     void RenderViewports();
 
@@ -284,6 +287,7 @@ private:
     std::string selectedTexture_;              // currently selected texture
     std::string selectedEntityClass_;          // currently selected entity class
     uint32_t selectedEntityId_ = 0;            // currently selected placed entity (for properties)
+    bool entityPropertiesRequested_ = false;
     bool entitySmartEdit_ = true;              // SmartEdit (Beginner) vs Raw KeyValues (Advanced)
 
     // Texture decoding cache (name -> GL texture, 0 = failed/missing)

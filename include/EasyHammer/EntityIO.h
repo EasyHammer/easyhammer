@@ -28,7 +28,14 @@ struct IOLink {
     std::string dstInput;
     float delay = 0.f;
     bool enabled = true;
+    std::string parameter;
+    int timesToFire = -1;
+    std::string externalTarget;
 };
+
+// Source VMF stores the output name as the key and five fields as its value.
+std::string EncodeConnection(const IOLink& link, const std::string& targetName);
+bool DecodeConnection(const std::string& value, IOLink& link);
 
 // Entity I/O editor state: manages IO links between entities.
 class EntityIO {

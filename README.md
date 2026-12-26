@@ -56,15 +56,34 @@ and the C++ runtime statically, so no extra DLLs are required.
 | `Esc` | Cancel placement / active drag |
 | `Enter` | Commit Block or Clip drag |
 
-### Build (Linux → Windows x64 cross-compile)
+### Editing
 
+Tools and Sidebar dock to the left and right on first launch. Drag their title
+bars to move or redock them. Select an object and drag a colored arrow to move
+it on the corresponding axis. Switch Transform to Rotate to use the rings.
+Escape cancels an active transform.
+
+Place a Blank entity, then right-click it to open Properties. Choose its class
+and use Connections to select an event, destination, and action. For example,
+place a Button and an Exit Door, then connect the button's OnPressed to the
+door's Open input. Add OnUnPressed to Close if the door should close on release.
+Alt+drag between entities also creates a connection. Save the map as a VMF to
+preserve connections.
+
+### Build and test on Windows
+
+Install CMake, Git, and Visual Studio 2022 Build Tools with Desktop development
+with C++ and the Windows SDK. The first configure downloads dependencies.
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
-cmake -S . -B build-win64
-cmake --build build-win64
-```
 
-The output is `build-win64/bin/EasyHammer.exe`.
-
+The executable is in `build/bin/Release/EasyHammer.exe`. For a single-config
+Linux build, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, then
+`cmake --build build` and `ctest --test-dir build --output-on-failure`.
 ## Repositories (project folder)
 
 - easyhammer (work + commit here): the unified editor

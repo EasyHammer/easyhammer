@@ -26,6 +26,10 @@ public:
     // Returns an empty AABB if the brush is unbounded or invalid.
     AABB ComputeBounds() const;
 
+    // Convex vertices and the ordered polygon on a particular plane.
+    std::vector<glm::vec3> Vertices() const;
+    std::vector<glm::vec3> FaceVertices(size_t planeIndex) const;
+
     // Test if a point is inside the brush (within epsilon of all planes)
     bool Contains(const glm::vec3& p, float epsilon = 0.1f) const;
 
