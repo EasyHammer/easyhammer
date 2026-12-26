@@ -2895,19 +2895,21 @@ void App::RenderViewports() {
         ImGui::DockBuilderSetNodeSize(dock_id, mv->WorkSize);
 
         ImGuiID center = dock_id;
-        ImGuiID leftDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.19f, nullptr, &center);
-        ImGuiID rightDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.27f, nullptr, &center);
+        dockLeft_ = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.19f, nullptr, &center);
+        dockRight_ = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.27f, nullptr, &center);
 
         ImGuiID topDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Up, 0.5f, nullptr, &center);
-        ImGuiID topRightDock = ImGui::DockBuilderSplitNode(topDock, ImGuiDir_Right, 0.5f, nullptr, &topDock);
-        ImGuiID botRightDock = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
+        dockTop_ = ImGui::DockBuilderSplitNode(topDock, ImGuiDir_Right, 0.5f, nullptr, &topDock);
+        dock3D_ = topDock;
+        dockFront_ = center;
+        dockSide_ = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
 
-        ImGui::DockBuilderDockWindow("Tools", leftDock);
-        ImGui::DockBuilderDockWindow("Sidebar", rightDock);
-        ImGui::DockBuilderDockWindow("3D Perspective", topDock);
-        ImGui::DockBuilderDockWindow("Top X/Y", topRightDock);
-        ImGui::DockBuilderDockWindow("Front Y/Z", center);
-        ImGui::DockBuilderDockWindow("Side X/Z", botRightDock);
+        ImGui::DockBuilderDockWindow("Tools", dockLeft_);
+        ImGui::DockBuilderDockWindow("Sidebar", dockRight_);
+        ImGui::DockBuilderDockWindow("3D Perspective", dock3D_);
+        ImGui::DockBuilderDockWindow("Top X/Y", dockTop_);
+        ImGui::DockBuilderDockWindow("Front Y/Z", dockFront_);
+        ImGui::DockBuilderDockWindow("Side X/Z", dockSide_);
         ImGui::DockBuilderFinish(dock_id);
     }
 
@@ -2925,20 +2927,23 @@ void App::RenderViewports() {
     auto drawScene = [this](Viewport& vp) { RenderScene(vp); };
     auto drawOverlay = [this](Viewport& vp) { RenderViewportOverlays(vp); };
 
-    // 3D Perspective - Top Left
-    ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
+    // Pin windows to their Hammer-style slots every frame so Tools stays left
+    // and Sidebar stays right (like Hammer), even if the user rearranges docks.
+    ImGui::SetNextWindowDockID(dockLeft_, ImGuiCond_Always);
+    RenderToolPalette();
+    ImGui::SetNextWindowDockID(dockRight_, ImGuiCond_Always);
+    RenderRightSidebar();
+
+    ImGui::SetNextWindowDockID(dock3D_, ImGuiCond_FirstUseEver);
     vp3D_->RenderUI(drawScene, drawOverlay);
 
-    // Top X/Y - Top Right
-    ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowDockID(dockTop_, ImGuiCond_FirstUseEver);
     vpTop_->RenderUI(drawScene, drawOverlay);
 
-    // Front Y/Z - Bottom Left
-    ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowDockID(dockFront_, ImGuiCond_FirstUseEver);
     vpFront_->RenderUI(drawScene, drawOverlay);
 
-    // Side X/Z - Bottom Right
-    ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowDockID(dockSide_, ImGuiCond_FirstUseEver);
     vpSide_->RenderUI(drawScene, drawOverlay);
 
     ImGui::End();

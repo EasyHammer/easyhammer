@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #else
 #include <unistd.h>
 #include <sys/wait.h>
@@ -166,17 +167,19 @@ bool MapCompiler::LaunchGame(
     const std::filesystem::path& gameDir,
     const std::string& mapName) {
 
+    // Portal 2 Steam AppID is 620. Use the steam://run/620// protocol so the
+    // game launches through the Steam client (with user auth, workshop, etc.)
+    // rather than launching portal2.exe directly. Launch options follow the
+    // double slash: steam://run/<appid>//<options>.
+    std::string steamUrl = "steam://run/620//-dev -console +map " + mapName;
+
 #ifdef _WIN32
-    std::string cmd = "\"" + (gameDir / "portal2.exe").string()
-        + "\" -dev -console +map " + mapName;
-    STARTUPINFOA si = {};
-    si.cb = sizeof(STARTUPINFOA);
-    PROCESS_INFORMATION pi = {};
-    return CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, FALSE,
-                          CREATE_NO_WINDOW, nullptr, gameDir.string().c_str(),
-                          &si, &pi) != 0;
+    HINSTANCE res = ShellExecuteA(nullptr, "open", steamUrl.c_str(), nullptr,
+                                  gameDir.string().c_str(), SW_SHOWNORMAL);
+    return (intptr_t)res > 32;
 #else
-    (void)gameDir; (void)mapName;
-    return false;
+    // Linux/Wine fallback: ask the desktop to open the steam:// URL.
+    std::string cmd = "xdg-open \"" + steamUrl + "\" &";
+    return system(cmd.c_str()) == 0;
 #endif
 }

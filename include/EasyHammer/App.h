@@ -244,6 +244,14 @@ private:
     std::unique_ptr<Viewport> vpFront_;
     std::unique_ptr<Viewport> vpSide_;
 
+    // Dock node IDs (cached so Tools/Sidebar stay pinned left/right every frame)
+    ImGuiID dockLeft_ = 0;
+    ImGuiID dockRight_ = 0;
+    ImGuiID dock3D_ = 0;
+    ImGuiID dockTop_ = 0;
+    ImGuiID dockFront_ = 0;
+    ImGuiID dockSide_ = 0;
+
     ToolType activeTool_ = ToolType::Selection;
     BlockToolState blockTool_;
     ClipToolState clipTool_;
