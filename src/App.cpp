@@ -479,9 +479,9 @@ void App::UpdatePlacementInteraction() {
                 CreateBoxBrush(minP, maxP, mat);
                 fprintf(stderr, "Placed %s brush: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) mat=%s\n",
                         placement_.label.c_str(), minP.x, minP.y, minP.z, maxP.x, maxP.y, maxP.z, mat.c_str());
-            } else if (placement_.kind == PlacementKind::Entity && !placement_.entityClass.empty()) {
+            } else if (placement_.kind == PlacementKind::Entity) {
                 glm::vec3 origin = world;
-                std::string cls = placement_.entityClass;
+                std::string cls = placement_.entityClass;  // may be empty for a "blank" entity
                 auto idHolder = std::make_shared<uint32_t>(0);
                 undoStack_.Push(std::make_unique<LambdaCommand<
                     std::function<void()>,
@@ -575,6 +575,21 @@ bool App::UpdateSelectionInteraction() {
         selectedEntityId_ = 0;
         gizmo_.targetId = 0;
         return true;
+    }
+    // Right-click an entity to select it and open its properties panel
+    // (where its class can be changed via the class selector).
+    if (io.MouseDown[1] && !prevRightDown_) {
+        uint32_t rEnt = PickEntity(*hv, local, 16.f);
+        if (rEnt != 0) {
+            selection_.Clear();
+            selection_.Select(rEnt);
+            selectedEntityId_ = rEnt;
+            for (const auto& e : entities_) {
+                if (e.id == rEnt) { selectedEntityClass_ = e.className; break; }
+            }
+            gizmo_.targetId = 0;
+            return true;
+        }
     }
     if (!shift) {
         selection_.Clear();
@@ -1044,6 +1059,7 @@ void App::RenderToolPalette() {
         { "Funnel",       PlacementKind::Entity, {"prop_funnel", "prop_survival_funnel"} },
         { "Light Bridge", PlacementKind::Entity, {"prop_light_bridge", "env_light_bridge", "light_bridge"} },
         { "Exit Door",    PlacementKind::Entity, {"prop_door_rotating_checkpoint", "prop_door_rotating"} },
+        { "Blank",        PlacementKind::Entity, {} },
     };
     for (const auto& b : buttons) {
         bool active = placement_.active && placement_.label == b.label;
@@ -1397,6 +1413,46 @@ void App::RemoveEntity(uint32_t id) {
         if (selection_.IsSelected(e.id)) selectedEntityId_ = e.id;
     }
     if (selectedEntityId_ == id) selectedEntityId_ = 0;
+}
+
+void App::ChangeEntityClass(uint32_t id, const std::string& newClass) {
+    PlacedEntity* ent = nullptr;
+    for (auto& e : entities_) {
+        if (e.id == id) { ent = &e; break; }
+    }
+    if (!ent) return;
+    if (ent->className == newClass) return;
+
+    std::string oldClass = ent->className;
+    ent->className = newClass;
+
+    // Update the classname keyvalue
+    auto& kvs = entityKeyValues_[id];
+    bool found = false;
+    for (auto& kv : kvs) {
+        if (kv.first == "classname") { kv.second = newClass; found = true; break; }
+    }
+    if (!found) kvs.emplace_back("classname", newClass);
+
+    // Re-initialize keyvalues from FGD defaults for the new class
+    if (fgdLoaded_) {
+        if (const FGDEntity* fgdEnt = FindEntity(fgdDoc_, newClass)) {
+            for (const auto& f : fgdEnt->fields) {
+                if (!f.defaultValue.empty()) {
+                    bool has = false;
+                    for (auto& kv : kvs) {
+                        if (kv.first == f.name) { has = true; break; }
+                    }
+                    if (!has) kvs.emplace_back(f.name, f.defaultValue);
+                }
+            }
+        }
+    }
+
+    // Refresh the displayed selected class
+    if (selectedEntityId_ == id) selectedEntityClass_ = newClass;
+
+    fprintf(stderr, "Changed entity #%u class: %s -> %s\n", id, oldClass.c_str(), newClass.c_str());
 }
 
 void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
@@ -3121,6 +3177,36 @@ void App::RenderRightSidebar() {
             const char* mode = entitySmartEdit_ ? "SmartEdit" : "Raw KeyValues";
             if (ImGui::Button(mode)) {
                 entitySmartEdit_ = !entitySmartEdit_;
+            }
+
+            // Class selector: change what this entity is (blank -> door,
+            // portal gun, player spawn, ...). Populated from the loaded FGD.
+            if (fgdLoaded_ && !fgdDoc_.entities.empty()) {
+                static std::string entClassItems;
+                entClassItems.clear();
+                int classIdx = -1;
+                int i = 0;
+                for (const auto& ent2 : fgdDoc_.entities) {
+                    entClassItems += ent2.classType;
+                    entClassItems += '\0';
+                    if (ent2.classType == selEnt->className) classIdx = i;
+                    ++i;
+                }
+                if (!entClassItems.empty()) entClassItems.pop_back();  // drop trailing \0
+                ImGui::SetNextItemWidth(-1.f);
+                if (ImGui::Combo("##entityclass", &classIdx, entClassItems.c_str())) {
+                    if (classIdx >= 0) {
+                        int j = 0;
+                        for (const auto& ent2 : fgdDoc_.entities) {
+                            if (j == classIdx) {
+                                ChangeEntityClass(selectedEntityId_, ent2.classType);
+                                break;
+                            }
+                            ++j;
+                        }
+                    }
+                }
+                ImGui::TextDisabled("Right-click any entity to set its class");
             }
 
             auto& kvs = entityKeyValues_[selectedEntityId_];

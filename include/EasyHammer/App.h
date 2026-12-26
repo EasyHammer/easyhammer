@@ -170,6 +170,10 @@ private:
     void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
     uint32_t AddEntity(const glm::vec3& origin, const std::string& className);
     void RemoveEntity(uint32_t id);
+    // Change an existing placed entity's class (e.g. blank -> door) and
+    // re-initialize its keyvalues from the FGD. Used by the blank entity
+    // workflow: place a blank, then pick a class in the properties panel.
+    void ChangeEntityClass(uint32_t id, const std::string& newClass);
     void HandleCompileKey(const SDL_Keysym& key);
 
     // Transform gizmo mode: translate (move) or rotate (spin around an axis)
