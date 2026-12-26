@@ -174,11 +174,22 @@ void App::AutoDetectPortal2() {
 
 void App::LoadFGD() {
     if (portal2Dir_.empty()) return;
-    std::filesystem::path fgdPath = portal2Dir_ / "portal2" / "fgd" / "portal2.fgd";
+    // Portal 2 ships portal2.fgd next to hammer.exe in bin/. Fall back to the
+    // older portal2/fgd/ location used by some SDK layouts.
+    std::vector<std::filesystem::path> candidates = {
+        portal2Dir_ / "bin" / "portal2.fgd",
+        portal2Dir_ / "portal2" / "fgd" / "portal2.fgd",
+        portal2Dir_ / "portal2.fgd",
+    };
+    std::filesystem::path fgdPath = candidates.front();
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(c, ec)) { fgdPath = c; break; }
+    }
     fgdDoc_ = ParseFGD(fgdPath);
     fgdLoaded_ = !fgdDoc_.entities.empty();
-    fprintf(stderr, "FGD loaded: %s (%zu entities)\n",
-            fgdLoaded_ ? "OK" : "failed", fgdDoc_.entities.size());
+    fprintf(stderr, "FGD loaded: %s (%zu entities) from %s\n",
+            fgdLoaded_ ? "OK" : "failed", fgdDoc_.entities.size(), fgdPath.string().c_str());
 }
 
 void App::LoadTextures() {
