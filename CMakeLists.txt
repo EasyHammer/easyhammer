@@ -229,10 +229,13 @@ if(NOT WIN32)
   )
 endif(NOT WIN32)
 
-target_link_libraries(EasyHammer PRIVATE
-  SDL2::SDL2
-  OpenGL::GL
-)
+if(WIN32)
+  # Link SDL2 statically so EasyHammer.exe is fully standalone (no SDL2.dll needed)
+  target_link_libraries(EasyHammer PRIVATE SDL2::SDL2-static)
+else()
+  target_link_libraries(EasyHammer PRIVATE SDL2::SDL2)
+endif()
+target_link_libraries(EasyHammer PRIVATE OpenGL::GL)
 if(NOT WIN32)
   target_link_libraries(EasyHammer PRIVATE
     tomcrypt
