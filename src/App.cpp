@@ -110,6 +110,12 @@ bool App::Init() {
         return false;
     }
 
+    // Determine the per-user settings directory for first-launch detection.
+    if (char* prefPath = SDL_GetPrefPath("EasyHammer", "EasyHammer")) {
+        settingsPath_ = prefPath;
+        SDL_free(prefPath);
+    }
+
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
@@ -232,8 +238,15 @@ bool App::Init() {
         LoadTextures();
     }
 
-    // Start in a useful, framed Portal test chamber instead of an empty map.
-    NewMap();
+    // First-launch detection: if no settings file exists yet, this is the
+    // first time the user has opened EasyHammer. Load the default base map.
+    LoadSettings();
+    if (firstLaunch_) {
+        LoadBaseMap();
+        SaveSettings();
+    }
+    // On subsequent launches start with an empty map: the default map appears
+    // only the first time. It can be reopened anytime via Help > Open Base Map.
 
     return true;
 }
@@ -1407,6 +1420,11 @@ void App::RenderTopBar() {
             ImGui::BulletText("Faith Plate: select it to edit the launch target in Properties");
             ImGui::BulletText("Esc cancels placement; Ctrl+Z/Y undo/redo");
             ImGui::BulletText("Ctrl+S saves; F9 compiles and runs the map");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Open Base Map")) {
+                LoadBaseMap();
+            }
+            ImGui::MenuItem("About", nullptr, nullptr, false);
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -3026,7 +3044,8 @@ bool App::UpdateGizmoInteraction() {
         gizmo_.active = GizmoAxis::None;
         return false;
     }
-    return true;
+
+    return gizmo_.dragging;
 }
 // --- Entity link drag-to-connect (Beginner mode) ---------------------------
 
@@ -5611,6 +5630,72 @@ static bool ParsePlaneTriple(const std::string& s, glm::vec3& p1, glm::vec3& p2,
     p2 = glm::vec3(v[3], v[4], v[5]);
     p3 = glm::vec3(v[6], v[7], v[8]);
     return true;
+}
+
+void App::LoadBaseMap() {
+    brushes_.clear();
+    entities_.clear();
+    entityIO_.Clear();
+    selection_.Clear();
+    entityKeyValues_.clear();
+    selectedEntityId_ = 0;
+    undoStack_.Clear();
+    CancelPlacement();
+    nextBrushId_ = 1;
+
+    const std::string mat = DefaultMaterial();
+    // A simple enclosed starter room: 512 x 512 footprint, 128 units high.
+    // Floor
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, 0.f), glm::vec3(256.f, 256.f, 16.f), mat);
+    // Ceiling
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, 112.f), glm::vec3(256.f, 256.f, 128.f), mat);
+    // West wall (-X)
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, 16.f), glm::vec3(-240.f, 256.f, 112.f), mat);
+    // East wall (+X)
+    CreateBoxBrush(glm::vec3(240.f, -256.f, 16.f), glm::vec3(256.f, 256.f, 112.f), mat);
+    // South wall (-Y)
+    CreateBoxBrush(glm::vec3(-240.f, -256.f, 16.f), glm::vec3(240.f, -240.f, 112.f), mat);
+    // North wall (+Y)
+    CreateBoxBrush(glm::vec3(-240.f, 240.f, 16.f), glm::vec3(240.f, 256.f, 112.f), mat);
+
+    // Player start at the centre of the room
+    AddEntity(glm::vec3(0.f, 0.f, 8.f), "info_player_start");
+
+    fprintf(stderr, "Loaded default base map\n");
+}
+
+void App::SaveSettings() {
+    if (settingsPath_.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(settingsPath_, ec);
+    std::ofstream out(settingsPath_ / "settings.ini");
+    if (out) {
+        out << "first_run=0\n";
+        out << "version=1\n";
+    }
+}
+
+void App::LoadSettings() {
+    if (settingsPath_.empty()) return;
+    std::filesystem::path settingsFile = settingsPath_ / "settings.ini";
+    std::error_code ec;
+    if (!std::filesystem::exists(settingsFile, ec)) {
+        firstLaunch_ = true;
+        return;
+    }
+    firstLaunch_ = false;
+    std::ifstream in(settingsFile);
+    if (!in) {
+        firstLaunch_ = true;
+        return;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("first_run=", 0) == 0) {
+            std::string val = line.substr(10);
+            firstLaunch_ = (val != "0");
+        }
+    }
 }
 
 bool App::LoadVMF(const std::filesystem::path& path) {

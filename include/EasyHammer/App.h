@@ -92,6 +92,12 @@ public:
     bool LoadVMF(const std::filesystem::path& path);
     bool SaveVMF(const std::filesystem::path& path);
 
+    // Default / base map: loads a starter room on first launch, and can be
+    // re-opened anytime via Help > Open Base Map.
+    void LoadBaseMap();
+    void SaveSettings();
+    void LoadSettings();
+
     // World brushes
     std::vector<Brush>& brushes() { return brushes_; }
     const std::vector<Brush>& brushes() const { return brushes_; }
@@ -244,6 +250,10 @@ private:
 
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
+
+    // First-launch / default map state
+    std::filesystem::path settingsPath_;
+    bool firstLaunch_ = true;
 
     bool running_ = true;
     EditorMode editorMode_ = EditorMode::Beginner;
