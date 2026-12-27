@@ -7,8 +7,10 @@
 #include <backends/imgui_impl_opengl3.h>
 
 #include "EasyHammer/GLLoader.h"
+#include "EasyHammer/StudioSkinning.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -17,7 +19,9 @@
 #include <cmath>
 #include <cctype>
 #include <cstdlib>
+#include <limits>
 #include <set>
+#include <mdlpp/mdlpp.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -50,7 +54,7 @@ bool App::Init() {
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
     window_ = SDL_CreateWindow(
-        "EasyHammer - Hammer++ CAD Editor",
+        "Untitled - EasyHammer",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1400, 900,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
@@ -75,6 +79,15 @@ bool App::Init() {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
+    // Replace ImGui's tiny bitmap default with the system UI font when present.
+    // This keeps the editor legible at its 1400x900 default window size.
+#ifdef _WIN32
+    if (std::filesystem::exists("C:/Windows/Fonts/segoeui.ttf"))
+        io.FontDefault = io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/segoeui.ttf", 16.f);
+#else
+    if (std::filesystem::exists("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+        io.FontDefault = io.Fonts->AddFontFromFileTTF("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16.f);
+#endif
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
 
@@ -155,6 +168,9 @@ bool App::Init() {
         LoadTextures();
     }
 
+    // Start in a useful, framed Portal test chamber instead of an empty map.
+    NewMap();
+
     return true;
 }
 
@@ -198,14 +214,39 @@ void App::AutoDetectPortal2() {
     auto p = SteamDetection::DetectPortal2();
     if (p) {
         portal2Dir_ = *p;
+        strncpy(manualSteamPath_, portal2Dir_.string().c_str(), sizeof(manualSteamPath_) - 1);
+        manualSteamPath_[sizeof(manualSteamPath_) - 1] = '\0';
+        mapStatus_ = "Portal 2 assets ready";
         fprintf(stderr, "Portal 2 detected at: %s\n", portal2Dir_.string().c_str());
     } else {
+        mapStatus_ = "Portal 2 not found; set its folder in Assets";
         fprintf(stderr, "Portal 2 not auto-detected. Set path manually.\n");
     }
 }
 
+bool App::SetPortal2Path(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto candidate = std::filesystem::weakly_canonical(path, ec);
+    if (ec || !SteamDetection::IsPortal2Path(candidate)) {
+        textureStatus_ = "That folder does not contain portal2.exe. Choose the Portal 2 install folder.";
+        mapStatus_ = "Portal 2 folder not valid";
+        return false;
+    }
+    portal2Dir_ = candidate;
+    strncpy(manualSteamPath_, portal2Dir_.string().c_str(), sizeof(manualSteamPath_) - 1);
+    manualSteamPath_[sizeof(manualSteamPath_) - 1] = '\0';
+    LoadFGD();
+    LoadTextures();
+    mapStatus_ = fgdLoaded_ && texturesLoaded_ ? "Portal 2 assets ready" : "Portal 2 found; some assets could not load";
+    return true;
+}
+
 void App::LoadFGD() {
-    if (portal2Dir_.empty()) return;
+    if (portal2Dir_.empty()) {
+        fgdLoaded_ = false;
+        fgdDoc_ = {};
+        return;
+    }
     // Portal 2 ships portal2.fgd next to hammer.exe in bin/. Fall back to the
     // older portal2/fgd/ location used by some SDK layouts.
     std::vector<std::filesystem::path> candidates = {
@@ -225,7 +266,11 @@ void App::LoadFGD() {
 }
 
 void App::LoadTextures() {
-    if (portal2Dir_.empty()) return;
+    if (portal2Dir_.empty()) {
+        texturesLoaded_ = false;
+        textureStatus_ = "Set the Portal 2 install folder to load textures.";
+        return;
+    }
     ClearTextureCache();
     std::filesystem::path vpkPath = SteamDetection::Pak01Path(portal2Dir_);
     if (vpkMount_.Open(vpkPath)) {
@@ -243,7 +288,11 @@ void App::LoadTextures() {
             else if (hasTex("metalwalls/metalwall_office_001")) selectedTexture_ = "metalwalls/metalwall_office_001";
             else if (!textureList_.empty()) selectedTexture_ = textureList_.front().name;
         }
+        textureStatus_ = "Loaded " + std::to_string(textureList_.size()) + " textures.";
     } else {
+        textureList_.clear();
+        texturesLoaded_ = false;
+        textureStatus_ = "Could not open " + vpkPath.string();
         fprintf(stderr, "Failed to open VPK: %s\n", vpkPath.string().c_str());
     }
 }
@@ -256,7 +305,7 @@ std::string App::DefaultMaterial() const {
 
 void App::HandleCompileKey(const SDL_Keysym& key) {
     if (key.sym == SDLK_F9 && !(key.mod & KMOD_CTRL)) {
-        compileDialogOpen_ = true;
+        OpenCompileDialog();
     }
     if (key.sym == SDLK_F7 && !(key.mod & KMOD_CTRL)) {
         textureApplierOpen_ = !textureApplierOpen_;
@@ -277,14 +326,21 @@ void App::ProcessInput() {
 
             const SDL_Keysym& k = e.key.keysym;
             bool ctrl = (k.mod & KMOD_CTRL) != 0;
-            if (ctrl && k.sym == SDLK_z) {
+            if (ctrl && k.sym == SDLK_n) {
+                if (e.key.repeat == 0) RequestNewMap();
+            } else if (ctrl && k.sym == SDLK_z) {
                 if (e.key.repeat == 0 && undoStack_.CanUndo()) undoStack_.Undo();
             } else if (ctrl && k.sym == SDLK_y) {
                 if (e.key.repeat == 0 && undoStack_.CanRedo()) undoStack_.Redo();
             } else if (ctrl && k.sym == SDLK_s) {
-                if (e.key.repeat == 0) { saveFileDialog_ = true; }
+                if (e.key.repeat == 0) {
+                    if (k.mod & KMOD_SHIFT) saveFileDialog_ = true;
+                    else SaveCurrentMap();
+                }
             } else if (ctrl && k.sym == SDLK_o) {
                 if (e.key.repeat == 0) { openFileDialog_ = true; }
+            } else if (!ctrl && e.key.repeat == 0 && k.sym == SDLK_f) {
+                FrameSelection();
             } else if (!ctrl && !(k.mod & KMOD_ALT) && e.key.repeat == 0 &&
                        (k.sym == SDLK_r || k.sym == SDLK_e) && !gizmo_.dragging) {
                 gizmoMode_ = k.sym == SDLK_r ? GizmoMode::Rotate : GizmoMode::Translate;
@@ -438,6 +494,50 @@ glm::vec3 App::MouseToWorldOnPlane(const glm::vec2& local, const Viewport& vp) c
     return rayOrigin + rayDir * t;
 }
 
+glm::vec3 App::MouseToWorldForPlacement(const glm::vec2& local, const Viewport& vp) const {
+    ImVec2 cs = vp.contentSize();
+    const float w = std::max(1.f, cs.x);
+    const float h = std::max(1.f, cs.y);
+    const float ndcX = (2.f * local.x) / w - 1.f;
+    const float ndcY = 1.f - (2.f * local.y) / h;
+    glm::vec4 viewPos = glm::inverse(vp.GetProjMatrix()) * glm::vec4(ndcX, ndcY, -1.f, 1.f);
+    if (std::abs(viewPos.w) < 1e-6f) return MouseToWorldOnPlane(local, vp);
+    viewPos /= viewPos.w;
+    glm::vec4 worldPos = glm::inverse(vp.GetViewMatrix()) * viewPos;
+    if (std::abs(worldPos.w) < 1e-6f) return MouseToWorldOnPlane(local, vp);
+    worldPos /= worldPos.w;
+
+    glm::vec3 rayOrigin = vp.type() == Viewport::Type::Perspective3D ? vp.eye : glm::vec3(worldPos);
+    glm::vec3 rayDir = vp.type() == Viewport::Type::Perspective3D
+        ? glm::normalize(glm::vec3(worldPos) - vp.eye)
+        : glm::normalize(vp.target - vp.eye);
+    float nearestT = std::numeric_limits<float>::max();
+    glm::vec3 hit(0.f);
+    for (const Brush& brush : brushes_) {
+        float enter = -std::numeric_limits<float>::max();
+        float leave = std::numeric_limits<float>::max();
+        bool intersects = true;
+        for (const Plane& plane : brush.planes) {
+            const float numer = plane.dist - glm::dot(plane.normal, rayOrigin);
+            const float denom = glm::dot(plane.normal, rayDir);
+            if (std::abs(denom) < 1e-6f) {
+                if (numer < 0.f) { intersects = false; break; }
+                continue;
+            }
+            const float t = numer / denom;
+            if (denom < 0.f) enter = std::max(enter, t);
+            else leave = std::min(leave, t);
+            if (enter > leave) { intersects = false; break; }
+        }
+        const float t = enter >= 0.f ? enter : leave;
+        if (intersects && t >= 0.f && t < nearestT) {
+            nearestT = t;
+            hit = rayOrigin + rayDir * t;
+        }
+    }
+    return nearestT < std::numeric_limits<float>::max() ? hit : MouseToWorldOnPlane(local, vp);
+}
+
 // --- Placement --------------------------------------------------------------
 
 void App::BeginPlacement(PlacementKind kind, const std::string& label, const std::string& entityClass) {
@@ -482,7 +582,7 @@ void App::UpdatePlacementInteraction() {
     Viewport* hv = HoveredViewport();
     if (hv) {
         glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
-        glm::vec3 world = MouseToWorldOnPlane(local, *hv);
+        glm::vec3 world = MouseToWorldForPlacement(local, *hv);
         world = SnapToGrid(world);
         placementPos_ = world;
         placementView_ = hv->type();
@@ -548,13 +648,153 @@ void App::UpdatePlacementInteraction() {
 
 // --- Selection / picking ----------------------------------------------------
 
+static glm::vec3 EntityPreviewExtent(const App::PlacedEntity& ent) {
+    if (ent.className == "trigger_catapult") return glm::vec3(16.f, 48.f, 4.f);
+    if (ent.className == "prop_dynamic" && ent.targetname.rfind("faithplate_", 0) == 0)
+        return glm::vec3(64.f, 64.f, 20.f);
+    if (ent.className == "info_target" && ent.targetname.rfind("faithplate_", 0) == 0)
+        return glm::vec3(8.f);
+    if (ent.className == "prop_testchamber_door") return glm::vec3(64.f, 8.f, 64.f);
+    if (ent.className.find("door") != std::string::npos) return glm::vec3(32.f, 6.f, 48.f);
+    if (ent.className == "prop_floor_button") return glm::vec3(24.f, 24.f, 4.f);
+    if (ent.className == "prop_button") return glm::vec3(10.f, 10.f, 8.f);
+    if (ent.className.find("funnel") != std::string::npos) return glm::vec3(24.f, 24.f, 24.f);
+    if (ent.className.find("light_bridge") != std::string::npos ||
+        ent.className == "prop_wall_projector") return glm::vec3(32.f, 8.f, 12.f);
+    if (ent.className.find("laser") != std::string::npos) return glm::vec3(12.f, 12.f, 12.f);
+    return glm::vec3(16.f);
+}
+
+static glm::vec3 EntityAngles(const App::PlacedEntity& ent,
+                              const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues) {
+    glm::vec3 angles(0.f);
+    if (auto it = keyValues.find(ent.id); it != keyValues.end())
+        for (const auto& kv : it->second) if (kv.first == "angles") {
+            std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
+            break;
+        }
+    return angles;
+}
+
+static glm::mat4 EntityTransform(const glm::vec3& origin, const glm::vec3& angles) {
+    return glm::translate(glm::mat4(1.f), origin) *
+        glm::rotate(glm::mat4(1.f), glm::radians(angles.y), glm::vec3(0, 0, 1)) *
+        glm::rotate(glm::mat4(1.f), glm::radians(angles.x), glm::vec3(0, 1, 0)) *
+        glm::rotate(glm::mat4(1.f), glm::radians(angles.z), glm::vec3(1, 0, 0));
+}
+
+static std::vector<glm::vec3> EntityPreviewCorners(const App::PlacedEntity& ent,
+                                                   const glm::vec3& angles) {
+    const glm::vec3 extent = EntityPreviewExtent(ent);
+    AABB local;
+    local.AddPoint(-extent);
+    local.AddPoint(extent);
+    const glm::mat4 transform = EntityTransform(ent.origin, angles);
+    std::vector<glm::vec3> corners;
+    for (const auto& corner : local.Corners())
+        corners.emplace_back(transform * glm::vec4(corner, 1.f));
+    return corners;
+}
+
+static uint32_t FaithPlateVisualId(const std::vector<App::PlacedEntity>& entities,
+                                   const std::vector<IOLink>& links,
+                                   const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues,
+                                   uint32_t triggerId) {
+    // Prefer the VMF output connection. It survives entity ID compaction when
+    // a map is saved and reopened, and it continues to work after renaming.
+    for (const auto& link : links) {
+        if (link.srcEntityId != triggerId || link.srcOutput != "OnCatapulted" ||
+            link.dstInput != "SetAnimation") continue;
+        for (const auto& entity : entities) {
+            if (entity.id != link.dstEntityId || entity.className != "prop_dynamic") continue;
+            auto kvs = keyValues.find(entity.id);
+            if (kvs == keyValues.end()) continue;
+            for (const auto& [key, value] : kvs->second)
+                if (key == "model" && value.find("faith_plate.mdl") != std::string::npos)
+                    return entity.id;
+        }
+    }
+    // Older maps from this editor may not contain the animation connection.
+    const std::string legacyName = "faithplate_" + std::to_string(triggerId) + "_model";
+    for (const auto& entity : entities)
+        if (entity.className == "prop_dynamic" && entity.targetname == legacyName)
+            return entity.id;
+    return 0;
+}
+
+static uint32_t FaithPlateTargetId(const std::vector<App::PlacedEntity>& entities,
+                                   const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues,
+                                   uint32_t triggerId) {
+    std::string targetName;
+    if (auto kvs = keyValues.find(triggerId); kvs != keyValues.end()) {
+        for (const auto& [key, value] : kvs->second)
+            if (key == "launchTarget") { targetName = value; break; }
+    }
+    if (targetName.empty()) return 0;
+    for (const auto& entity : entities)
+        if (entity.className == "info_target" && entity.targetname == targetName) return entity.id;
+    return 0;
+}
+
+static std::vector<uint32_t> FaithPlatePartnerIds(
+        const std::vector<App::PlacedEntity>& entities, const std::vector<IOLink>& links,
+        const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues,
+        uint32_t triggerId) {
+    return {FaithPlateVisualId(entities, links, keyValues, triggerId),
+            FaithPlateTargetId(entities, keyValues, triggerId)};
+}
+
+static uint32_t FaithPlateOwnerId(
+        const std::vector<App::PlacedEntity>& entities, const std::vector<IOLink>& links,
+        const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues,
+        uint32_t entityId) {
+    for (const auto& entity : entities) {
+        if (entity.id == entityId && entity.className == "trigger_catapult") return entityId;
+        if (entity.className != "trigger_catapult") continue;
+        for (uint32_t partnerId : FaithPlatePartnerIds(entities, links, keyValues, entity.id))
+            if (partnerId == entityId) return entity.id;
+    }
+    return entityId;
+}
+
 uint32_t App::PickEntity(Viewport& vp, const glm::vec2& local, float threshold) const {
     uint32_t bestId = 0;
-    float bestDist = threshold;
+    float bestScore = std::numeric_limits<float>::max();
     for (const auto& e : entities_) {
-        glm::vec2 s = vp.ProjectLocal(e.origin);
-        float d = glm::length(s - local);
-        if (d < bestDist) { bestDist = d; bestId = e.id; }
+        const auto corners = EntityPreviewCorners(e, EntityAngles(e, entityKeyValues_));
+        float minX = std::numeric_limits<float>::max();
+        float minY = std::numeric_limits<float>::max();
+        float maxX = -std::numeric_limits<float>::max();
+        float maxY = -std::numeric_limits<float>::max();
+        bool valid = true;
+        for (const glm::vec3& corner : corners) {
+            const glm::vec2 projected = vp.ProjectLocal(corner);
+            if (!std::isfinite(projected.x) || !std::isfinite(projected.y) ||
+                std::abs(projected.x) > 1e5f || std::abs(projected.y) > 1e5f) {
+                valid = false;
+                break;
+            }
+            minX = std::min(minX, projected.x);
+            minY = std::min(minY, projected.y);
+            maxX = std::max(maxX, projected.x);
+            maxY = std::max(maxY, projected.y);
+        }
+        if (!valid) continue;
+
+        const float dx = std::max({minX - local.x, 0.f, local.x - maxX});
+        const float dy = std::max({minY - local.y, 0.f, local.y - maxY});
+        const float edgeDistance = std::sqrt(dx * dx + dy * dy);
+        if (edgeDistance > threshold) continue;
+
+        // Prefer a preview containing the cursor, then the nearest entity origin
+        // when two visible previews overlap (common around puzzle mechanisms).
+        const glm::vec2 center = vp.ProjectLocal(e.origin);
+        const float centerDistance = glm::length(center - local);
+        const float score = edgeDistance * 2048.f + centerDistance;
+        if (score < bestScore) {
+            bestScore = score;
+            bestId = FaithPlateOwnerId(entities_, entityIO_.links(), entityKeyValues_, e.id);
+        }
     }
     return bestId;
 }
@@ -609,7 +849,6 @@ bool App::UpdateSelectionInteraction() {
             selection_.Select(id);
             selectedEntityId_ = id;
             for (const auto& e : entities_) if (e.id == id) selectedEntityClass_ = e.className;
-            entityPropertiesRequested_ = true;
             return true;
         }
     }
@@ -623,6 +862,8 @@ bool App::UpdateSelectionInteraction() {
         for (const auto& e : entities_) {
             if (e.id == entId) { selectedEntityClass_ = e.className; break; }
         }
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            entityPropertiesRequested_ = true;
         return true;
     }
     uint32_t brushId = PickBrush(*hv, local);
@@ -633,8 +874,8 @@ bool App::UpdateSelectionInteraction() {
         gizmo_.targetId = 0;
         return true;
     }
-    // Right-click properties are handled before left-click selection.
-    // (where its class can be changed via the class selector).
+    // Keep right-click as a quick entity selection gesture. Double left-click
+    // opens the property editor after the normal first-click selection.
     if (io.MouseDown[1] && !prevRightDown_) {
         uint32_t rEnt = PickEntity(*hv, local, 16.f);
         if (rEnt != 0) {
@@ -662,7 +903,7 @@ bool App::UpdateEntityToolInteraction() {
     Viewport* hv = HoveredViewport();
     if (hv) {
         glm::vec2 local(io.MousePos.x - hv->screenPos().x, io.MousePos.y - hv->screenPos().y);
-        glm::vec3 world = SnapToGrid(MouseToWorldOnPlane(local, *hv));
+        glm::vec3 world = SnapToGrid(MouseToWorldForPlacement(local, *hv));
         placementPos_ = world;
         placementView_ = hv->type();
         hasPlacementPos_ = true;
@@ -708,9 +949,24 @@ void App::DeleteSelection() {
 
     auto removedBrushes = std::make_shared<std::vector<Brush>>();
     for (size_t idx : brushIndices) removedBrushes->push_back(brushes_[idx]);
+    // Include the generated Faith Plate mesh whenever its invisible launch
+    // trigger is deleted; the two entities form one user-facing object.
+    for (uint32_t id : std::vector<uint32_t>(entIds)) {
+        for (const auto& entity : entities_) if (entity.id == id && entity.className == "trigger_catapult") {
+            for (uint32_t partnerId : FaithPlatePartnerIds(entities_, entityIO_.links(), entityKeyValues_, id))
+                if (partnerId != 0) entIds.push_back(partnerId);
+        }
+    }
+    std::sort(entIds.begin(), entIds.end());
+    entIds.erase(std::unique(entIds.begin(), entIds.end()), entIds.end());
+
     auto removedEntities = std::make_shared<std::vector<PlacedEntity>>();
+    auto removedEntityKvs = std::make_shared<std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>>();
+    const auto removedLinks = std::make_shared<std::vector<IOLink>>(entityIO_.links());
     for (uint32_t id : entIds) {
         for (const auto& e : entities_) if (e.id == id) removedEntities->push_back(e);
+        if (auto kv = entityKeyValues_.find(id); kv != entityKeyValues_.end())
+            (*removedEntityKvs)[id] = kv->second;
     }
 
     undoStack_.Push(std::make_unique<LambdaCommand<
@@ -724,12 +980,15 @@ void App::DeleteSelection() {
             selection_.Clear();
             selectedEntityId_ = 0;
         },
-        [this, removedBrushes, removedEntities]() {
+        [this, removedBrushes, removedEntities, removedEntityKvs, removedLinks]() {
             for (const auto& b : *removedBrushes) { brushes_.push_back(b); selection_.Select(b.id); }
             for (const auto& e : *removedEntities) {
                 entities_.push_back(e);
                 selection_.Select(e.id);
             }
+            for (const auto& [id, kvs] : *removedEntityKvs) entityKeyValues_[id] = kvs;
+            entityIO_.Clear();
+            for (const auto& link : *removedLinks) entityIO_.AddLink(link);
         },
         "Delete Selection"));
 
@@ -958,13 +1217,11 @@ void App::RenderTopBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Map", "Ctrl+N")) {
-                brushes_.clear(); entities_.clear(); entityIO_.Clear(); selection_.Clear();
-                entityKeyValues_.clear(); selectedEntityId_ = 0; nextBrushId_ = 1;
-                undoStack_.Clear(); CancelPlacement();
+                RequestNewMap();
             }
             if (ImGui::MenuItem("Open...", "Ctrl+O")) { openFileDialog_ = true; }
-            if (ImGui::MenuItem("Save", "Ctrl+S")) { saveFileDialog_ = true; }
-            if (ImGui::MenuItem("Save As...")) { saveFileDialog_ = true; }
+            if (ImGui::MenuItem("Save", "Ctrl+S")) { SaveCurrentMap(); }
+            if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S")) { saveFileDialog_ = true; }
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) running_ = false;
             ImGui::EndMenu();
@@ -987,6 +1244,7 @@ void App::RenderTopBar() {
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Grid", nullptr, &showGrid_);
             ImGui::MenuItem("Axes", nullptr, &showAxes_);
+            if (ImGui::MenuItem("Frame Selection", "F", nullptr, selection_.Count() > 0)) FrameSelection();
             ImGui::Separator();
             ImGui::MenuItem("Wireframe", nullptr, &showWireframe_);
             if (ImGui::MenuItem("Cordon Bounds", nullptr, &cordonEnabled_)) {}
@@ -997,12 +1255,12 @@ void App::RenderTopBar() {
         if (ImGui::BeginMenu("Assets")) {
             if (ImGui::MenuItem("Auto-detect Portal 2")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
             if (ImGui::MenuItem("Load FGD...")) { openFileDialog_ = true; }
-            if (ImGui::MenuItem("Load Textures...")) { openFileDialog_ = true; }
+            if (ImGui::MenuItem("Reload Textures")) { LoadTextures(); }
             if (ImGui::MenuItem("Texture Applier")) { textureApplierOpen_ = true; }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Map")) {
-            if (ImGui::MenuItem("Run Map", "F9")) { compileDialogOpen_ = true; }
+            if (ImGui::MenuItem("Run Map", "F9")) { OpenCompileDialog(); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Mode")) {
@@ -1012,17 +1270,39 @@ void App::RenderTopBar() {
             if (ImGui::MenuItem("Advanced", nullptr, &advanced)) setEditorMode(EditorMode::Advanced);
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Help")) {
+            ImGui::TextDisabled("Viewport controls");
+            ImGui::BulletText("3D: hold RMB and move mouse to look");
+            ImGui::BulletText("3D: hold RMB + WASD to fly; Q/E down/up");
+            ImGui::BulletText("3D: mouse wheel zooms; Shift moves faster");
+            ImGui::BulletText("2D: wheel zooms to cursor; middle drag pans");
+            ImGui::BulletText("F frames the selected object in 3D");
+            ImGui::Separator();
+            ImGui::TextDisabled("Editing");
+            ImGui::BulletText("Click a palette item, then click a viewport");
+            ImGui::BulletText("Faith Plate: select it to edit the launch target in Properties");
+            ImGui::BulletText("Esc cancels placement; Ctrl+Z/Y undo/redo");
+            ImGui::BulletText("Ctrl+S saves; F9 compiles and runs the map");
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Texture Applier", "F7", &textureApplierOpen_)) {}
-        if (ImGui::MenuItem("Run Map", "F9")) { compileDialogOpen_ = true; }
+        if (ImGui::MenuItem("Run Map", "F9")) { OpenCompileDialog(); }
         ImGui::EndMainMenuBar();
     }
 }
 
 void App::RenderToolPalette() {
     if (!ImGui::Begin("Tools")) { ImGui::End(); return; }
-    ImGui::Text("Tool Palette");
+    ImGui::Text("Build");
     ImGui::Separator();
+
+    if (brushes_.empty() && entities_.empty()) {
+        ImGui::TextWrapped("New to EasyHammer? Start with a sealed room, then add a player start and puzzle objects.");
+        if (ImGui::Button("Create starter chamber", ImVec2(-1.f, 30.f))) CreateStarterRoom();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Makes a 512-unit room with floor, walls, ceiling, player spawn, and light.");
+        ImGui::Separator();
+    }
 
     const char* toolLabels[] = { "Selection (1)", "Block Tool (2)", "Clipping Tool (3)", "Vertex Tool (4)", "Entity Tool (5)" };
     for (int i = 0; i < 5; ++i) {
@@ -1078,7 +1358,7 @@ void App::RenderToolPalette() {
             ImGui::TextColored(ImVec4(0.3f, 0.9f, 1.f, 1.f), "Class: %s", selectedEntityClass_.c_str());
         }
     } else if (activeTool_ == ToolType::Selection) {
-        ImGui::TextWrapped("Click to select. Drag arrows to move or choose Rotate for rings. Right-click an entity for properties. Alt+drag connects entities. Del deletes.");
+    ImGui::TextWrapped("Click to select. Move uses arrows, Rotate uses rings, and Scale uses square handles. Right-click an entity for properties. Alt+drag connects entities. Del deletes.");
     }
 
     ImGui::Separator();
@@ -1094,7 +1374,7 @@ void App::RenderToolPalette() {
 
     ImGui::Separator();
     ImGui::TextUnformatted("Transform");
-    const char* gizmoNames[] = { "Translate", "Rotate", "Scale blocks" };
+    const char* gizmoNames[] = { "Move", "Rotate", "Scale" };
     int cur = (int)gizmoMode_;
     if (ImGui::Combo("##gizmo", &cur, gizmoNames, 3)) {
         gizmoMode_ = (GizmoMode)cur;
@@ -1106,23 +1386,23 @@ void App::RenderToolPalette() {
     if (ImGui::Button("Rotate")) { gizmoMode_ = GizmoMode::Rotate; setActiveTool(ToolType::Selection); }
     ImGui::SameLine();
     if (ImGui::Button("Scale")) { gizmoMode_ = GizmoMode::Scale; setActiveTool(ToolType::Selection); }
-    if (gizmoMode_ == GizmoMode::Scale) ImGui::TextWrapped("Select a block, then drag an axis handle to resize it.");
+    if (gizmoMode_ == GizmoMode::Scale) ImGui::TextWrapped("Select a brush. Drag a colored handle to scale that axis, or drag the center handle to scale uniformly.");
     ImGui::Checkbox("Snap rotation to 90 degrees", &rotationSnap_);
     ImGui::TextDisabled("R rotate | E move | Shift free rotate");
 
     ImGui::Separator();
     ImGui::Text("Beginner Palette");
-    ImGui::TextDisabled("Click a button, then click in a viewport");
+    ImGui::TextDisabled("Choose a tool, then click a viewport. Esc cancels.");
     struct PaletteBtn { const char* label; PlacementKind kind; std::vector<std::string> classes; };
     static const PaletteBtn buttons[] = {
         { "Wall",         PlacementKind::BrushWall, {} },
         { "Cube",         PlacementKind::BrushCube, {} },
         { "Button",       PlacementKind::Entity, {"prop_floor_button", "prop_button"} },
         { "Faith Plate",  PlacementKind::Entity, {"trigger_catapult"} },
-        { "Laser",        PlacementKind::Entity, {"prop_laser_emitter", "prop_laser_catcher", "env_laser"} },
-        { "Funnel",       PlacementKind::Entity, {"prop_funnel", "prop_survival_funnel"} },
-        { "Light Bridge", PlacementKind::Entity, {"prop_light_bridge", "env_light_bridge", "light_bridge"} },
-        { "Exit Door",    PlacementKind::Entity, {"prop_door_rotating_checkpoint", "prop_door_rotating"} },
+        { "Laser",        PlacementKind::Entity, {"env_portal_laser", "prop_laser_catcher", "prop_laser_relay"} },
+        { "Funnel",       PlacementKind::Entity, {"prop_tractor_beam", "prop_survival_funnel"} },
+        { "Light Bridge", PlacementKind::Entity, {"prop_wall_projector", "prop_light_bridge", "light_bridge"} },
+        { "Exit Door",    PlacementKind::Entity, {"prop_testchamber_door", "prop_door_rotating_checkpoint", "prop_door_rotating"} },
         { "Blank",        PlacementKind::Entity, {} },
     };
     // Icon colors for each palette tool (Hammer-style colored icons)
@@ -1170,20 +1450,26 @@ void App::RenderToolPalette() {
                 BeginPlacement(b.kind, b.label);
             }
         }
+        if (ImGui::IsItemHovered() && std::string(b.label) == "Faith Plate")
+            ImGui::SetTooltip("Places a working assembly: launch trigger, animated plate model, and a named destination 512 units above it.");
         if (active) ImGui::PopStyleColor();
     }
     ImGui::End();
 }
 
 void App::RenderAssetBrowser() {
-    ImGui::Text("Portal 2 Path:");
+    ImGui::Text("Portal 2 install folder:");
     if (portal2Dir_.empty()) {
         ImGui::TextColored(ImVec4(0.8f, 0.3f, 0.3f, 1.f), "Not detected");
     } else {
         ImGui::TextWrapped("%s", portal2Dir_.string().c_str());
     }
-    ImGui::InputText("Manual Path", manualSteamPath_, IM_ARRAYSIZE(manualSteamPath_));
-    if (ImGui::Button("Detect")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::InputTextWithHint("##portal2path", "Folder containing portal2.exe", manualSteamPath_, IM_ARRAYSIZE(manualSteamPath_));
+    if (ImGui::Button("Use this folder")) SetPortal2Path(manualSteamPath_);
+    ImGui::SameLine();
+    if (ImGui::Button("Auto-detect")) { AutoDetectPortal2(); LoadFGD(); LoadTextures(); }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find Portal 2 in your Steam libraries.");
 
     ImGui::Separator();
     ImGui::Text("FGD Entities: %s (%zu)", fgdLoaded_ ? "loaded" : "not loaded", fgdDoc_.entities.size());
@@ -1285,7 +1571,11 @@ void App::RenderAssetBrowser() {
             }
             if (shown >= kMaxThumbs) { ImGui::TextDisabled("... more matches, refine filter ..."); break; }
             ImGui::PushID((int)i);
-            GLuint gl = GetTextureGL(tex.name);
+            // VTF decoding is synchronous, so only decode thumbnails that are
+            // actually within the scroll viewport. Offscreen rows stay cheap
+            // until the user scrolls to them.
+            const bool thumbnailVisible = ImGui::IsRectVisible(ImVec2(36.f, 36.f));
+            GLuint gl = thumbnailVisible ? GetTextureGL(tex.name) : 0;
             bool clicked = false;
             ImVec2 thumbPos = ImGui::GetCursorScreenPos();
             if (gl != 0) {
@@ -1413,9 +1703,12 @@ void App::RenderTextureApplier() {
                 break;
             }
             ImGui::PushID((int)i);
-            GLuint gl = GetTextureGL(tex.name);
             ImVec2 thumbSize(64.f, 64.f);
             ImVec2 p = ImGui::GetCursorScreenPos();
+            // Avoid decompressing a batch of VTF files just to populate cells
+            // that the scroll panel clips out of view.
+            const bool thumbnailVisible = ImGui::IsRectVisible(thumbSize);
+            GLuint gl = thumbnailVisible ? GetTextureGL(tex.name) : 0;
             bool clicked = false;
             if (gl != 0) {
                 clicked = ImGui::ImageButton("##tex", (ImTextureID)(intptr_t)gl, thumbSize);
@@ -1482,13 +1775,188 @@ uint32_t App::AddEntity(const glm::vec3& origin, const std::string& className) {
             }
         }
     }
+    if (className == "trigger_catapult") EnsureFaithPlateAssembly(newId, true);
 
     fprintf(stderr, "Placed entity: %s at (%.1f, %.1f, %.1f)\n",
             className.c_str(), origin.x, origin.y, origin.z);
     return newId;
 }
 
+bool App::EnsureFaithPlateAssembly(uint32_t triggerId, bool enablePlayerAndPhysics) {
+    auto triggerIt = std::find_if(entities_.begin(), entities_.end(), [triggerId](const PlacedEntity& entity) {
+        return entity.id == triggerId && entity.className == "trigger_catapult";
+    });
+    if (triggerIt == entities_.end()) return false;
+
+    bool changed = false;
+    const glm::vec3 triggerOrigin = triggerIt->origin;
+    auto& triggerKvs = entityKeyValues_[triggerId];
+    auto findValue = [&triggerKvs](const char* key) -> std::string* {
+        for (auto& kv : triggerKvs) if (kv.first == key) return &kv.second;
+        return nullptr;
+    };
+    auto setIfMissing = [&triggerKvs, &changed](const char* key, const std::string& value) {
+        for (auto& kv : triggerKvs) if (kv.first == key) return &kv.second;
+        triggerKvs.emplace_back(key, value);
+        changed = true;
+        return &triggerKvs.back().second;
+    };
+
+    if (triggerIt->solids.empty()) {
+        Brush volume(nextBrushId_++);
+        const glm::vec3 lo = triggerOrigin + glm::vec3(-16.f, -48.f, -4.f);
+        const glm::vec3 hi = triggerOrigin + glm::vec3( 16.f,  48.f,  4.f);
+        volume.planes = {
+            Plane(glm::vec3(-1.f, 0.f, 0.f), -lo.x), Plane(glm::vec3(1.f, 0.f, 0.f), hi.x),
+            Plane(glm::vec3(0.f, -1.f, 0.f), -lo.y), Plane(glm::vec3(0.f, 1.f, 0.f), hi.y),
+            Plane(glm::vec3(0.f, 0.f, -1.f), -lo.z), Plane(glm::vec3(0.f, 0.f, 1.f), hi.z)
+        };
+        volume.faceTextures.assign(6, "tools/toolstrigger");
+        triggerIt->solids.push_back(std::move(volume));
+        changed = true;
+    }
+
+    setIfMissing("playerSpeed", "450");
+    setIfMissing("physicsSpeed", "450");
+    setIfMissing("useThresholdCheck", "0");
+    setIfMissing("launchDirection", "-90 0 0");
+    std::string* spawnflags = findValue("spawnflags");
+    if (!spawnflags) {
+        spawnflags = setIfMissing("spawnflags", "4105");
+    } else {
+        char* end = nullptr;
+        const long value = std::strtol(spawnflags->c_str(), &end, 10);
+        if (end != spawnflags->c_str() && *end == '\0' && value >= 0) {
+            const long massAwareValue = value | 4096L | (enablePlayerAndPhysics ? 9L : 0L);
+            if (massAwareValue != value) {
+                *spawnflags = std::to_string(massAwareValue);
+                changed = true;
+            }
+        }
+    }
+
+    std::string* targetNameValue = findValue("launchTarget");
+    std::string targetName = targetNameValue ? *targetNameValue : std::string{};
+    uint32_t targetId = targetName.empty() ? 0 : FaithPlateTargetId(entities_, entityKeyValues_, triggerId);
+    if (!targetId) {
+        if (targetName.empty()) {
+            targetName = "faithplate_" + std::to_string(triggerId) + "_target";
+            for (const auto& entity : entities_) {
+                if (entity.targetname == targetName && entity.className != "info_target") {
+                    targetName += "_catapult";
+                    break;
+                }
+            }
+            targetNameValue = setIfMissing("launchTarget", targetName);
+            if (targetNameValue && *targetNameValue != targetName) {
+                *targetNameValue = targetName;
+                changed = true;
+            }
+        }
+        PlacedEntity target;
+        target.id = nextBrushId_++;
+        target.className = "info_target";
+        target.origin = triggerOrigin + glm::vec3(0.f, 0.f, 512.f);
+        target.targetname = targetName;
+        const uint32_t newTargetId = target.id;
+        const glm::vec3 targetOrigin = target.origin;
+        entities_.push_back(std::move(target));
+        entityKeyValues_[newTargetId] = {
+            {"classname", "info_target"}, {"targetname", targetName},
+            {"origin", std::to_string((int)targetOrigin.x) + " " +
+                std::to_string((int)targetOrigin.y) + " " + std::to_string((int)targetOrigin.z)}
+        };
+        changed = true;
+    }
+
+    uint32_t visualId = FaithPlateVisualId(entities_, entityIO_.links(), entityKeyValues_, triggerId);
+    if (!visualId) {
+        float nearestPlate = std::numeric_limits<float>::max();
+        for (const auto& entity : entities_) {
+            if (entity.className != "prop_dynamic" ||
+                entity.targetname.rfind("faithplate_", 0) != 0 ||
+                entity.targetname.size() < 6 || entity.targetname.substr(entity.targetname.size() - 6) != "_model")
+                continue;
+            const bool pairedElsewhere = std::any_of(entityIO_.links().begin(), entityIO_.links().end(),
+                [triggerId, &entity](const IOLink& link) {
+                    return link.srcOutput == "OnCatapulted" && link.dstInput == "SetAnimation" &&
+                        link.dstEntityId == entity.id && link.srcEntityId != triggerId;
+                });
+            if (pairedElsewhere) continue;
+            auto kvs = entityKeyValues_.find(entity.id);
+            if (kvs == entityKeyValues_.end()) continue;
+            bool isFaithPlateModel = false;
+            for (const auto& [key, value] : kvs->second)
+                if (key == "model" && value.find("faith_plate.mdl") != std::string::npos)
+                    isFaithPlateModel = true;
+            if (!isFaithPlateModel) continue;
+            const glm::vec3 offset = entity.origin - triggerOrigin;
+            const float distance = glm::dot(offset, offset);
+            if (distance < nearestPlate) {
+                nearestPlate = distance;
+                visualId = entity.id;
+            }
+        }
+    }
+    if (!visualId) {
+        PlacedEntity plate;
+        plate.id = nextBrushId_++;
+        plate.className = "prop_dynamic";
+        plate.origin = triggerOrigin;
+        plate.targetname = "faithplate_" + std::to_string(triggerId) + "_model";
+        const glm::vec3 plateOrigin = plate.origin;
+        const glm::vec3 plateAngles = EntityAngles(*triggerIt, entityKeyValues_);
+        const std::string plateTarget = plate.targetname;
+        char angleText[96];
+        std::snprintf(angleText, sizeof(angleText), "%.2f %.2f %.2f",
+            plateAngles.x, plateAngles.y, plateAngles.z);
+        visualId = plate.id;
+        entities_.push_back(std::move(plate));
+        entityKeyValues_[visualId] = {
+            {"classname", "prop_dynamic"}, {"targetname", plateTarget},
+            {"origin", std::to_string((int)plateOrigin.x) + " " +
+                std::to_string((int)plateOrigin.y) + " " + std::to_string((int)plateOrigin.z)},
+            {"angles", angleText}, {"model", "models/props/faith_plate.mdl"}, {"solid", "0"}
+        };
+        changed = true;
+    }
+
+    const bool animationLinked = std::any_of(entityIO_.links().begin(), entityIO_.links().end(),
+        [triggerId, visualId](const IOLink& link) {
+            return link.srcEntityId == triggerId && link.srcOutput == "OnCatapulted" &&
+                link.dstEntityId == visualId && link.dstInput == "SetAnimation";
+        });
+    if (!animationLinked) {
+        IOLink animatePlate;
+        animatePlate.srcEntityId = triggerId;
+        animatePlate.srcOutput = "OnCatapulted";
+        animatePlate.dstEntityId = visualId;
+        animatePlate.dstInput = "SetAnimation";
+        animatePlate.parameter = "angled";
+        entityIO_.AddLink(animatePlate);
+        changed = true;
+    }
+    return changed;
+}
+
 void App::RemoveEntity(uint32_t id) {
+    // The Faith Plate's visual model is a separate prop_dynamic. Keep it tied
+    // to the launch trigger for delete/undo and placement undo.
+    bool isCatapult = false;
+    uint32_t plateId = 0;
+    for (const auto& entity : entities_) if (entity.id == id) {
+        isCatapult = entity.className == "trigger_catapult";
+        break;
+    }
+    std::vector<uint32_t> partnerIds;
+    if (isCatapult) partnerIds = FaithPlatePartnerIds(entities_, entityIO_.links(), entityKeyValues_, id);
+    for (uint32_t partnerId : partnerIds) {
+        if (partnerId == 0) continue;
+        entityKeyValues_.erase(partnerId);
+        entities_.erase(std::remove_if(entities_.begin(), entities_.end(), [partnerId](const PlacedEntity& entity) {
+            return entity.id == partnerId;
+        }), entities_.end());
+    }
     for (auto it = entities_.begin(); it != entities_.end(); ++it) {
         if (it->id == id) {
             entities_.erase(it);
@@ -1499,7 +1967,10 @@ void App::RemoveEntity(uint32_t id) {
     // Remove links referencing this entity
     std::vector<IOLink> keep;
     for (const auto& l : entityIO_.links()) {
-        if (l.srcEntityId != id && l.dstEntityId != id) keep.push_back(l);
+        bool referencesRemoved = l.srcEntityId == id || l.dstEntityId == id;
+        for (uint32_t partnerId : partnerIds)
+            referencesRemoved = referencesRemoved || l.srcEntityId == partnerId || l.dstEntityId == partnerId;
+        if (!referencesRemoved) keep.push_back(l);
     }
     entityIO_.Clear();
     for (const auto& l : keep) entityIO_.AddLink(l);
@@ -1519,7 +1990,10 @@ void App::ChangeEntityClass(uint32_t id, const std::string& newClass) {
     if (ent->className == newClass) return;
 
     std::string oldClass = ent->className;
+    const std::vector<uint32_t> oldPartners = oldClass == "trigger_catapult"
+        ? FaithPlatePartnerIds(entities_, entityIO_.links(), entityKeyValues_, id) : std::vector<uint32_t>{};
     ent->className = newClass;
+    if (oldClass == "trigger_catapult" && newClass != "trigger_catapult") ent->solids.clear();
     // Keep an existing targetname stable so other connections continue to work.
 
     // Update the classname keyvalue
@@ -1545,6 +2019,27 @@ void App::ChangeEntityClass(uint32_t id, const std::string& newClass) {
         }
     }
 
+    if (newClass != "trigger_catapult") {
+        std::vector<IOLink> keep;
+        for (const auto& link : entityIO_.links()) {
+            bool removeLink = false;
+            for (uint32_t partnerId : oldPartners)
+                removeLink = removeLink || link.srcEntityId == partnerId || link.dstEntityId == partnerId;
+            if (!removeLink) keep.push_back(link);
+        }
+        entityIO_.Clear();
+        for (const auto& link : keep) entityIO_.AddLink(link);
+        for (uint32_t partnerId : oldPartners) {
+            if (partnerId == 0) continue;
+            entityKeyValues_.erase(partnerId);
+            entities_.erase(std::remove_if(entities_.begin(), entities_.end(), [partnerId](const PlacedEntity& entity) {
+                return entity.id == partnerId;
+            }), entities_.end());
+        }
+    }
+
+    if (newClass == "trigger_catapult") EnsureFaithPlateAssembly(id, true);
+
     // Refresh the displayed selected class
     if (selectedEntityId_ == id) selectedEntityClass_ = newClass;
 
@@ -1552,7 +2047,12 @@ void App::ChangeEntityClass(uint32_t id, const std::string& newClass) {
 }
 
 void App::PlaceEntityAt(const glm::vec3& origin, const std::string& className) {
-    (void)AddEntity(origin, className);
+    auto idHolder = std::make_shared<uint32_t>(0);
+    undoStack_.Push(std::make_unique<LambdaCommand<
+        std::function<void()>, std::function<void()>>>(
+        [this, origin, className, idHolder]() { *idHolder = AddEntity(origin, className); },
+        [this, idHolder]() { RemoveEntity(*idHolder); },
+        "Place Entity"));
 }
 
 void App::RenderEntityLinks(Viewport& vp) {
@@ -1577,72 +2077,150 @@ void App::RenderEntityLinks(Viewport& vp) {
 }
 
 void App::RenderTrajectoryArcs(Viewport& vp) {
+    if (vp.type() != Viewport::Type::Perspective3D) return;
     // Render Faith Plate (trigger_catapult) trajectory arcs
-    glLineWidth(1.5f);
-    glBegin(GL_LINE_STRIP);
-    glColor3f(1.0f, 0.7f, 0.0f);  // orange
-
     const int segments = 32;
     const float duration = 1.5f;
     const glm::vec3 gravity(0.f, 0.f, -600.f);
 
     for (const auto& ent : entities_) {
         if (ent.className != "trigger_catapult") continue;
-
-        glm::vec3 velocity(200.f, 0.f, 300.f);  // example launch velocity
+        glm::vec3 velocity(0.f, 0.f, 450.f);
+        float arcDuration = duration;
+        float speed = 450.f;
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end()) {
+            glm::vec3 launchAngles(-90.f, 0.f, 0.f);
+            for (const auto& kv : it->second) {
+                if (kv.first == "launchDirection") std::sscanf(kv.second.c_str(), "%f %f %f", &launchAngles.x, &launchAngles.y, &launchAngles.z);
+                else if (kv.first == "playerSpeed") speed = std::strtof(kv.second.c_str(), nullptr);
+            }
+            float pitch = glm::radians(launchAngles.x), yaw = glm::radians(launchAngles.y);
+            velocity = speed * glm::vec3(cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), -sinf(pitch));
+        }
+        const uint32_t targetId = FaithPlateTargetId(entities_, entityKeyValues_, ent.id);
+        for (const auto& target : entities_) if (target.id == targetId && target.className == "info_target") {
+            const glm::vec3 delta = target.origin - ent.origin;
+            const glm::vec2 horizontal(delta.x, delta.y);
+            const float horizontalDistance = glm::length(horizontal);
+            speed = std::max(speed, 1.f);
+            if (horizontalDistance > 1.f) {
+                arcDuration = horizontalDistance / speed;
+                const glm::vec2 horizontalDirection = horizontal / horizontalDistance;
+                velocity.x = horizontalDirection.x * speed;
+                velocity.y = horizontalDirection.y * speed;
+            } else {
+                arcDuration = 1.5f;
+                velocity.x = 0.f;
+                velocity.y = 0.f;
+            }
+            velocity.z = delta.z / arcDuration + 0.5f * 600.f * arcDuration;
+            break;
+        }
         glm::vec3 pos = ent.origin;
-
+        glLineWidth(2.f);
+        glColor3f(1.0f, 0.7f, 0.0f);
+        glBegin(GL_LINE_STRIP);
         for (int i = 0; i <= segments; ++i) {
-            float t = duration * (float)i / (float)segments;
+            float t = arcDuration * (float)i / (float)segments;
             glm::vec3 p = pos + velocity * t + 0.5f * gravity * t * t;
             glVertex3fv(glm::value_ptr(p));
         }
+        glEnd();
     }
-    glEnd();
 }
 
 void App::RenderLaserBeams(Viewport& vp) {
-    // Render laser beams from env_laser entities
-    glLineWidth(2.0f);
-    glBegin(GL_LINES);
-    glColor3f(1.0f, 0.0f, 0.0f);  // red laser
-
+    if (vp.type() != Viewport::Type::Perspective3D) return;
+    // Clip the preview to the nearest solid face or laser receiver so beams
+    // don't visibly pass through chamber walls or their target devices.
     for (const auto& ent : entities_) {
-        if (ent.className != "env_laser") continue;
-        // Laser points along +X by default
-        glm::vec3 end = ent.origin + glm::vec3(512.f, 0.f, 0.f);
-        glVertex3fv(glm::value_ptr(ent.origin));
+        if (ent.className != "env_portal_laser" && ent.className != "env_laser" && ent.className != "prop_laser_emitter") continue;
+        glm::vec3 angles(0.f);
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end())
+            for (const auto& kv : it->second) if (kv.first == "angles")
+                std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
+        float pitch = glm::radians(angles.x), yaw = glm::radians(angles.y);
+        glm::vec3 direction(cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), -sinf(pitch));
+        if (glm::length(direction) < 0.001f) direction = glm::vec3(1.f, 0.f, 0.f);
+        direction = glm::normalize(direction);
+        const glm::vec3 start = ent.origin + direction * 16.f;
+        float beamLength = 768.f;
+        for (const auto& brush : brushes_) {
+            for (const auto& plane : brush.planes) {
+                const float denominator = glm::dot(plane.normal, direction);
+                if (std::abs(denominator) < 1e-5f) continue;
+                const float distance = (plane.dist - glm::dot(plane.normal, start)) / denominator;
+                if (distance <= 0.5f || distance >= beamLength) continue;
+                if (brush.Contains(start + direction * distance, 0.1f)) beamLength = distance;
+            }
+        }
+        for (const auto& target : entities_) {
+            if (target.id == ent.id || (target.className != "prop_laser_catcher" &&
+                target.className != "prop_laser_relay")) continue;
+            const glm::vec3 offset = target.origin - start;
+            const float distance = glm::dot(offset, direction);
+            if (distance <= 0.5f || distance >= beamLength) continue;
+            const glm::vec3 perpendicular = offset - direction * distance;
+            const glm::vec3 extent = EntityPreviewExtent(target);
+            const float hitRadius = std::max({extent.x, extent.y, extent.z, 16.f});
+            if (glm::length(perpendicular) <= hitRadius) beamLength = distance;
+        }
+        const glm::vec3 end = start + direction * beamLength;
+        glLineWidth(3.f);
+        glColor3f(1.0f, 0.08f, 0.04f);
+        glBegin(GL_LINES);
+        glVertex3fv(glm::value_ptr(start));
         glVertex3fv(glm::value_ptr(end));
+        glEnd();
     }
-    glEnd();
 }
 
 void App::RenderFunnelBridgePreviews(Viewport& vp) {
+    if (vp.type() != Viewport::Type::Perspective3D) return;
     // Render funnel (prop_survival_funnel) and light_bridge previews
     glLineWidth(1.0f);
 
     for (const auto& ent : entities_) {
-        if (ent.className == "prop_survival_funnel") {
-            // Funnel: cone shape
+        glm::vec3 angles(0.f);
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end())
+            for (const auto& kv : it->second) if (kv.first == "angles")
+                std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
+        const glm::mat4 transform = glm::translate(glm::mat4(1.f), ent.origin) *
+            glm::rotate(glm::mat4(1.f), glm::radians(angles.y), glm::vec3(0, 0, 1)) *
+            glm::rotate(glm::mat4(1.f), glm::radians(angles.x), glm::vec3(0, 1, 0)) *
+            glm::rotate(glm::mat4(1.f), glm::radians(angles.z), glm::vec3(1, 0, 0));
+        const auto point = [&transform](const glm::vec3& local) {
+            return glm::vec3(transform * glm::vec4(local, 1.f));
+        };
+        if (ent.className == "prop_survival_funnel" || ent.className == "prop_funnel" || ent.className == "prop_tractor_beam") {
+            // Source point entities project forward along local +X at zero angles.
+            // Keep the editor preview on that same axis as prop_tractor_beam.
             glColor3f(0.0f, 0.8f, 1.0f);
-            glBegin(GL_LINE_LOOP);
             const int segments = 16;
-            float radius = 64.f;
-            for (int i = 0; i <= segments; ++i) {
-                float angle = 2.f * 3.14159f * (float)i / (float)segments;
-                glm::vec3 p = ent.origin + glm::vec3(
-                    cosf(angle) * radius, sinf(angle) * radius, 0.f);
-                glVertex3fv(glm::value_ptr(p));
+            for (int ring = 0; ring < 5; ++ring) {
+                float x = 16.f + ring * 48.f;
+                float radius = 18.f + ring * 14.f;
+                glBegin(GL_LINE_LOOP);
+                for (int i = 0; i < segments; ++i) {
+                    float angle = 2.f * 3.14159f * (float)i / (float)segments;
+                    glVertex3fv(glm::value_ptr(point(glm::vec3(x, cosf(angle) * radius, sinf(angle) * radius))));
+                }
+                glEnd();
             }
-            glEnd();
-        } else if (ent.className == "light_bridge") {
-            // Light bridge: horizontal plane
+        } else if (ent.className.find("light_bridge") != std::string::npos || ent.className == "prop_wall_projector") {
+            // Bright plane plus boundary makes the projected bridge visible at a glance.
             glColor3f(0.2f, 0.6f, 1.0f);
+            glBegin(GL_QUADS);
+            glVertex3fv(glm::value_ptr(point(glm::vec3(-64.f, -8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(64.f, -8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(64.f, 8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(-64.f, 8.f, 0.f))));
+            glEnd();
             glBegin(GL_LINE_LOOP);
-            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(-64.f, -8.f, 0.f)));
-            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(64.f, -8.f, 0.f)));
-            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(64.f, 8.f, 0.f)));
-            glVertex3fv(glm::value_ptr(ent.origin + glm::vec3(-64.f, 8.f, 0.f)));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(-64.f, -8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(64.f, -8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(64.f, 8.f, 0.f))));
+            glVertex3fv(glm::value_ptr(point(glm::vec3(-64.f, 8.f, 0.f))));
             glEnd();
         }
     }
@@ -1749,7 +2327,7 @@ void App::RenderTransformGizmo(Viewport& vp) {
     glLoadIdentity();
 
     glDisable(GL_DEPTH_TEST);
-    glLineWidth(3.f);
+    glLineWidth(gizmoMode_ == GizmoMode::Rotate ? 7.f : 3.5f);
 
     // Draw axes as screen-space lines / rotation rings
     glm::vec2 sOrigin = ProjectToScreen(origin, vp);
@@ -1784,6 +2362,9 @@ void App::RenderTransformGizmo(Viewport& vp) {
                 default: color = glm::vec3(0.5f); break;
             }
             glColor3f(color.x, color.y, color.z);
+            // A generous stroke makes the rings read clearly and gives the
+            // mouse target a visual width that matches its hit tolerance.
+            glLineWidth(gizmo_.active == axis ? 9.f : 7.f);
             glBegin(GL_LINE_LOOP);
             for (int s = 0; s < segments; ++s) {
                 float ang = 2.f * 3.1415926f * (float)s / (float)segments;
@@ -1808,12 +2389,31 @@ void App::RenderTransformGizmo(Viewport& vp) {
                 default: break;
             }
             glColor3f(color.x, color.y, color.z);
+            if (gizmoMode_ == GizmoMode::Scale) glLineWidth(gizmo_.active == axis ? 7.f : 5.f);
             glBegin(GL_LINES);
             glVertex2f(sOrigin.x, sOrigin.y);
             glVertex2f(sEnd.x, sEnd.y);
             glEnd();
             glm::vec2 along = sEnd - sOrigin;
-            if (glm::length(along) > 12.f) {
+            if (gizmoMode_ == GizmoMode::Scale) {
+                // Unity-style scale handles: fixed-size squares stay easy to
+                // see at every camera distance and match the pick region.
+                const float half = gizmo_.active == axis ? 9.f : 8.f;
+                glBegin(GL_QUADS);
+                glVertex2f(sEnd.x - half, sEnd.y - half);
+                glVertex2f(sEnd.x + half, sEnd.y - half);
+                glVertex2f(sEnd.x + half, sEnd.y + half);
+                glVertex2f(sEnd.x - half, sEnd.y + half);
+                glEnd();
+                glLineWidth(1.5f);
+                glColor3f(0.08f, 0.08f, 0.08f);
+                glBegin(GL_LINE_LOOP);
+                glVertex2f(sEnd.x - half, sEnd.y - half);
+                glVertex2f(sEnd.x + half, sEnd.y - half);
+                glVertex2f(sEnd.x + half, sEnd.y + half);
+                glVertex2f(sEnd.x - half, sEnd.y + half);
+                glEnd();
+            } else if (glm::length(along) > 12.f) {
                 along = glm::normalize(along);
                 glm::vec2 across(-along.y, along.x);
                 glm::vec2 base = sEnd - along * 10.f;
@@ -1823,6 +2423,23 @@ void App::RenderTransformGizmo(Viewport& vp) {
                 glVertex2f(base.x - across.x * 4.f, base.y - across.y * 4.f);
                 glEnd();
             }
+        }
+        if (gizmoMode_ == GizmoMode::Scale) {
+            const float half = gizmo_.active == GizmoAxis::Uniform ? 10.f : 8.f;
+            glColor3f(0.95f, 0.95f, 0.95f);
+            glBegin(GL_QUADS);
+            glVertex2f(sOrigin.x - half, sOrigin.y - half);
+            glVertex2f(sOrigin.x + half, sOrigin.y - half);
+            glVertex2f(sOrigin.x + half, sOrigin.y + half);
+            glVertex2f(sOrigin.x - half, sOrigin.y + half);
+            glEnd();
+            glColor3f(0.08f, 0.08f, 0.08f);
+            glBegin(GL_LINE_LOOP);
+            glVertex2f(sOrigin.x - half, sOrigin.y - half);
+            glVertex2f(sOrigin.x + half, sOrigin.y - half);
+            glVertex2f(sOrigin.x + half, sOrigin.y + half);
+            glVertex2f(sOrigin.x - half, sOrigin.y + half);
+            glEnd();
         }
     }
 
@@ -1855,14 +2472,23 @@ void App::MoveBrushTo(uint32_t id, const glm::vec3& center) {
 void App::MoveEntityTo(uint32_t id, const glm::vec3& pos) {
     for (auto& e : entities_) {
         if (e.id != id) continue;
+        const glm::vec3 delta = pos - e.origin;
+        const auto partnerIds = FaithPlatePartnerIds(entities_, entityIO_.links(), entityKeyValues_, id);
         e.origin = pos;
-        auto& kvs = entityKeyValues_[e.id];
-        bool found = false;
-        std::string val = std::to_string((int)pos.x) + " " + std::to_string((int)pos.y) + " " + std::to_string((int)pos.z);
-        for (auto& kv : kvs) {
-            if (kv.first == "origin") { kv.second = val; found = true; break; }
-        }
-        if (!found && !kvs.empty()) kvs.emplace_back("origin", val);
+        auto updateOrigin = [this](PlacedEntity& entity) {
+            auto& kvs = entityKeyValues_[entity.id];
+            const std::string val = std::to_string((int)entity.origin.x) + " " +
+                std::to_string((int)entity.origin.y) + " " + std::to_string((int)entity.origin.z);
+            for (auto& kv : kvs) if (kv.first == "origin") { kv.second = val; return; }
+            kvs.emplace_back("origin", val);
+        };
+        updateOrigin(e);
+        for (uint32_t partnerId : partnerIds) if (partnerId != 0)
+            for (auto& partner : entities_) if (partner.id == partnerId) {
+                partner.origin += delta;
+                updateOrigin(partner);
+                break;
+            }
         return;
     }
 }
@@ -1912,13 +2538,17 @@ void App::RotateBrush(uint32_t id, const glm::vec3& center, GizmoAxis axis, floa
 void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
     for (auto& e : entities_) {
         if (e.id != id) continue;
+        const auto partnerIds = FaithPlatePartnerIds(entities_, entityIO_.links(), entityKeyValues_, id);
         auto& kvs = entityKeyValues_[e.id];
-        // Hammer-style angles: "pitch yaw roll" (X=pitch, Y=yaw, Z=roll)
-        int comp = 0;
+        // Apply the gizmo's world-axis rotation to the entity orientation.
+        // Source stores angles as pitch/yaw/roll, whose axes differ from the
+        // editor's world X/Y/Z axes. Updating Euler components directly made
+        // the model, preview bounds and picker disagree after rotation.
+        glm::vec3 rotateAxis(0.f);
         switch (axis) {
-            case GizmoAxis::X: comp = 0; break;
-            case GizmoAxis::Y: comp = 1; break;
-            case GizmoAxis::Z: comp = 2; break;
+            case GizmoAxis::X: rotateAxis.x = 1.f; break;
+            case GizmoAxis::Y: rotateAxis.y = 1.f; break;
+            case GizmoAxis::Z: rotateAxis.z = 1.f; break;
             default: return;
         }
         float cur[3] = {0.f, 0.f, 0.f};
@@ -1930,11 +2560,25 @@ void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
                 break;
             }
         }
-        cur[comp] += angleDeg;
-        // Normalize to [-180, 180]
-        for (int i = 0; i < 3; ++i) {
-            while (cur[i] > 180.f) cur[i] -= 360.f;
-            while (cur[i] < -180.f) cur[i] += 360.f;
+        const glm::mat4 current =
+            glm::rotate(glm::mat4(1.f), glm::radians(cur[1]), glm::vec3(0, 0, 1)) *
+            glm::rotate(glm::mat4(1.f), glm::radians(cur[0]), glm::vec3(0, 1, 0)) *
+            glm::rotate(glm::mat4(1.f), glm::radians(cur[2]), glm::vec3(1, 0, 0));
+        const glm::mat4 rotated = glm::rotate(glm::mat4(1.f), glm::radians(angleDeg), rotateAxis) * current;
+        const glm::mat3 m(rotated);
+        const float pitch = std::asin(std::clamp(-m[0][2], -1.f, 1.f));
+        const float cp = std::cos(pitch);
+        cur[0] = glm::degrees(pitch);
+        if (std::abs(cp) > 1e-5f) {
+            cur[1] = glm::degrees(std::atan2(m[0][1], m[0][0]));
+            cur[2] = glm::degrees(std::atan2(m[1][2], m[2][2]));
+        } else {
+            cur[1] = glm::degrees(std::atan2(-m[1][0], m[1][1]));
+            cur[2] = 0.f;
+        }
+        for (float& value : cur) {
+            value = std::remainder(value, 360.f);
+            if (value <= -180.f) value += 360.f;
         }
         char buf[64];
         snprintf(buf, sizeof(buf), "%.2f %.2f %.2f", cur[0], cur[1], cur[2]);
@@ -1945,6 +2589,29 @@ void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
         } else {
             kvs.emplace_back("angles", buf);
         }
+        const glm::vec3 partnerRotateAxis = GizmoAxisDir(axis);
+        for (uint32_t partnerId : partnerIds) if (partnerId != 0)
+            for (auto& partner : entities_) if (partner.id == partnerId) {
+                partner.origin = RotatePointAround(partner.origin, e.origin, partnerRotateAxis, angleDeg);
+                auto& partnerKvs = entityKeyValues_[partner.id];
+                bool partnerHasAngles = false;
+                for (auto& kv : partnerKvs) if (kv.first == "angles") {
+                    kv.second = buf;
+                    partnerHasAngles = true;
+                    break;
+                }
+                if (!partnerHasAngles) partnerKvs.emplace_back("angles", buf);
+                bool originUpdated = false;
+                for (auto& kv : partnerKvs) if (kv.first == "origin") {
+                    kv.second = std::to_string((int)partner.origin.x) + " " +
+                        std::to_string((int)partner.origin.y) + " " + std::to_string((int)partner.origin.z);
+                    originUpdated = true;
+                    break;
+                }
+                if (!originUpdated) partnerKvs.emplace_back("origin", std::to_string((int)partner.origin.x) + " " +
+                    std::to_string((int)partner.origin.y) + " " + std::to_string((int)partner.origin.z));
+                break;
+            }
         return;
     }
 }
@@ -1989,9 +2656,14 @@ bool App::UpdateGizmoInteraction() {
     };
     if (!gizmo_.dragging && io.MouseDown[0] && !prevLeftDown_ && !io.KeyAlt) {
         GizmoAxis best = GizmoAxis::None;
-        float bestDistance = 11.f;
+        float bestDistance = gizmoMode_ == GizmoMode::Rotate ? 21.f : 18.f;
         glm::vec2 origin = ProjectToScreen(center, *vp);
+        if (gizmoMode_ == GizmoMode::Scale && glm::length(mouse - origin) <= 15.f) {
+            best = GizmoAxis::Uniform;
+            bestDistance = glm::length(mouse - origin);
+        }
         for (int i = 1; i <= 3; ++i) {
+            if (best == GizmoAxis::Uniform) break;
             auto axis = static_cast<GizmoAxis>(i);
             if (gizmoMode_ != GizmoMode::Rotate) {
                 if (gizmoMode_ == GizmoMode::Scale && !brush) continue;
@@ -2042,14 +2714,19 @@ bool App::UpdateGizmoInteraction() {
             if (isBrush) MoveBrushTo(target, pos); else MoveEntityTo(target, pos);
         }
     } else if (gizmoMode_ == GizmoMode::Scale) {
-        glm::vec2 start = ProjectToScreen(pivot, *vp);
-        glm::vec2 end = ProjectToScreen(pivot + dir * length, *vp);
-        glm::vec2 projected = end - start;
-        float squared = glm::dot(projected, projected);
-        if (isBrush && squared > 1.f) {
-            float factor = std::max(0.02f, 1.f + glm::dot(mouse - gizmo_.dragStartScreen, projected) / squared);
-            int component = static_cast<int>(axis) - 1;
-            glm::vec3 scale(1.f); scale[component] = factor;
+        if (isBrush) {
+            glm::vec3 scale(1.f);
+            if (axis == GizmoAxis::Uniform) {
+                scale = glm::vec3(std::clamp(std::exp(-(mouse.y - gizmo_.dragStartScreen.y) / 100.f), 0.02f, 100.f));
+            } else {
+                glm::vec2 start = ProjectToScreen(pivot, *vp);
+                glm::vec2 end = ProjectToScreen(pivot + dir * length, *vp);
+                glm::vec2 projected = end - start;
+                float squared = glm::dot(projected, projected);
+                if (squared <= 1.f) return true;
+                float factor = std::max(0.02f, 1.f + glm::dot(mouse - gizmo_.dragStartScreen, projected) / squared);
+                scale[static_cast<int>(axis) - 1] = factor;
+            }
             for (auto& b : brushes_) if (b.id == target) {
                 b.planes = gizmo_.originalPlanes;
                 for (auto& p : b.planes) {
@@ -2727,27 +3404,250 @@ void App::DrawBrush3D(Brush& brush, Viewport& vp) {
         }
     }
 }
+std::string App::ResolveEntityModel(const PlacedEntity& ent) const {
+    auto modelFromText = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        size_t start = text.find("models/");
+        size_t end = text.find(".mdl", start);
+        if (start == std::string::npos || end == std::string::npos) return std::string{};
+        return text.substr(start, end + 4 - start);
+    };
+    if (ent.className == "prop_tractor_beam") {
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end()) {
+            for (const auto& kv : it->second) {
+                std::string key = kv.first;
+                std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                std::string value = kv.second;
+                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (key == "use128model" &&
+                    (value == "1" || value == "true" || value == "yes"))
+                    return "models/props_ingame/tractor_beam_128.mdl";
+            }
+        }
+    }
+    if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end()) {
+        for (const auto& kv : it->second) if (kv.first == "model") {
+            std::string model = modelFromText(kv.second);
+            if (!model.empty()) return model;
+        }
+    }
+    if (const FGDEntity* fgd = FindEntity(fgdDoc_, ent.className)) {
+        for (const auto& [name, value] : fgd->classProperties) {
+            std::string key = name;
+            std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            if (key.find("studio") == std::string::npos && key.find("model") == std::string::npos) continue;
+            std::string model = modelFromText(value);
+            if (!model.empty()) return model;
+        }
+    }
+    return {};
+}
+
+bool App::DrawStudioModel(const PlacedEntity& ent, const std::string& modelOverride) {
+    if (!vpkMount_.IsOpen()) return false;
+    std::string modelPath = modelOverride.empty() ? ResolveEntityModel(ent) : modelOverride;
+    if (modelPath.empty()) return false;
+    auto& cached = studioModelCache_[modelPath];
+    if (!cached.attempted) {
+        cached.attempted = true;
+        auto mdl = vpkMount_.ReadEntry(modelPath);
+        std::string base = modelPath.substr(0, modelPath.size() - 4);
+        std::optional<std::vector<unsigned char>> vtx;
+        for (const char* suffix : {".dx90.vtx", ".dx80.vtx", ".sw.vtx", ".vtx"}) {
+            vtx = vpkMount_.ReadEntry(base + suffix);
+            if (vtx) break;
+        }
+        auto vvd = vpkMount_.ReadEntry(base + ".vvd");
+        if (!mdl || !vtx || !vvd) return false;
+        mdlpp::StudioModel studio;
+        if (!studio.open(*mdl, *vtx, *vvd)) return false;
+        mdlpp::BakedModel baked = studio.processModelData();
+
+        cached.boneParents.reserve(studio.mdl.bones.size());
+        cached.poseToBone.reserve(studio.mdl.bones.size());
+        glm::vec4 identityRotation(0.f, 0.f, 0.f, 1.f);
+        CachedStudioModel::Pose bindPose;
+        for (const auto& bone : studio.mdl.bones) {
+            glm::mat4 poseToBone(1.f);
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col)
+                    poseToBone[col][row] = bone.poseToBone[row][col];
+            cached.boneParents.push_back(bone.parent);
+            cached.poseToBone.push_back(poseToBone);
+            bindPose.positions.emplace_back(bone.position[0], bone.position[1], bone.position[2]);
+            bindPose.rotations.emplace_back(bone.rotationQuat[0], bone.rotationQuat[1],
+                                            bone.rotationQuat[2], bone.rotationQuat[3]);
+        }
+        cached.poses.emplace("bindpose", bindPose);
+        for (const auto& sequence : studio.mdl.sequences) {
+            if (sequence.label.empty() || sequence.animIndices.empty()) continue;
+            CachedStudioModel::Pose pose = bindPose;
+            for (int16_t animIndex : sequence.animIndices) {
+                if (animIndex < 0 || static_cast<size_t>(animIndex) >= studio.mdl.animations.size()) continue;
+                const auto& animation = studio.mdl.animations[static_cast<size_t>(animIndex)];
+                for (const auto& animBone : animation.boneAnimations) {
+                    const size_t boneIndex = animBone.bone;
+                    if (boneIndex >= pose.rotations.size()) continue;
+                    if (std::holds_alternative<sourcepp::math::QuatCompressed48>(animBone.staticRotation)) {
+                        const auto q = std::get<sourcepp::math::QuatCompressed48>(animBone.staticRotation).decompress();
+                        pose.rotations[boneIndex] = glm::vec4(q[0], q[1], q[2], q[3]);
+                    } else if (std::holds_alternative<sourcepp::math::QuatCompressed64>(animBone.staticRotation)) {
+                        // sourcepp currently models this packed 64-bit value as
+                        // 12 bytes on MSVC. Decode the actual eight-byte disk format.
+                        const auto& packedValue = std::get<sourcepp::math::QuatCompressed64>(animBone.staticRotation);
+                        uint64_t packed = 0;
+                        std::memcpy(&packed, &packedValue, sizeof(packed));
+                        const glm::quat q = StudioSkinning::DecodeCompressedQuat64(packed);
+                        pose.rotations[boneIndex] = glm::vec4(q.x, q.y, q.z, q.w);
+                    }
+                    if (animBone.staticPosition) {
+                        const auto p = animBone.staticPosition->decompress();
+                        pose.positions[boneIndex] = glm::vec3(p[0], p[1], p[2]);
+                    }
+                }
+            }
+            std::string label = sequence.label;
+            std::transform(label.begin(), label.end(), label.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            cached.poses[label] = std::move(pose);
+        }
+        cached.positions.reserve(baked.vertices.size());
+        cached.normals.reserve(baked.vertices.size());
+        cached.texcoords.reserve(baked.vertices.size());
+        cached.boneWeights.reserve(baked.vertices.size());
+        cached.vertexBones.reserve(baked.vertices.size());
+        for (const auto& vertex : baked.vertices) {
+            cached.positions.emplace_back(vertex.position[0], vertex.position[1], vertex.position[2]);
+            cached.normals.emplace_back(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
+            cached.texcoords.emplace_back(vertex.uv[0], vertex.uv[1]);
+            cached.boneWeights.push_back({ vertex.boneWeight.weight[0], vertex.boneWeight.weight[1], vertex.boneWeight.weight[2] });
+            cached.vertexBones.push_back({ vertex.boneWeight.bones[0], vertex.boneWeight.bones[1], vertex.boneWeight.bones[2] });
+        }
+        for (const auto& mesh : baked.meshes) {
+            CachedStudioModel::Mesh out;
+            out.indices.assign(mesh.indices.begin(), mesh.indices.end());
+            if (mesh.materialIndex >= 0 && (size_t)mesh.materialIndex < studio.mdl.materials.size()) {
+                const std::string& material = studio.mdl.materials[(size_t)mesh.materialIndex].name;
+                std::vector<std::string> candidates;
+                for (const auto& directory : studio.mdl.materialDirectories) {
+                    std::string path = directory;
+                    if (!path.empty() && path.back() != '/') path.push_back('/');
+                    path += material;
+                    candidates.push_back(std::move(path));
+                }
+                candidates.push_back(material);
+                for (std::string path : candidates) {
+                    if (path.size() >= 4 && path.substr(path.size() - 4) == ".vmt") path.resize(path.size() - 4);
+                    auto vmt = vpkMount_.ReadEntry("materials/" + path + ".vmt");
+                    if (!vmt) continue;
+                    std::string text(vmt->begin(), vmt->end());
+                    std::string lower = text;
+                    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                    size_t key = lower.find("$basetexture");
+                    if (key == std::string::npos) continue;
+                    size_t start = key + 12;
+                    while (start < text.size() && (std::isspace((unsigned char)text[start]) || text[start] == '"')) ++start;
+                    size_t end = start;
+                    while (end < text.size() && !std::isspace((unsigned char)text[end]) && text[end] != '"') ++end;
+                    if (end > start) { out.textureName = text.substr(start, end - start); break; }
+                }
+            }
+            cached.meshes.push_back(std::move(out));
+        }
+    }
+    if (cached.positions.empty() || cached.meshes.empty()) return false;
+
+    // Studio vertices in VVD are authored in the model's bind space. Source
+    // renders them through the current bone pose and each bone's poseToBone
+    // matrix; drawing the raw positions leaves moving props visibly assembled
+    // differently from the game.
+    const CachedStudioModel::Pose* activePose = nullptr;
+    if (ent.className == "prop_tractor_beam") {
+        bool forward = true; // prop_tractor_beam's default linearForce is +250.
+        if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end()) {
+            for (const auto& [key, value] : it->second) {
+                std::string lowerKey = key;
+                std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (lowerKey != "linearforce") continue;
+                char* end = nullptr;
+                const float force = std::strtof(value.c_str(), &end);
+                if (end != value.c_str()) forward = force >= 0.f;
+                break;
+            }
+        }
+        const auto pose = cached.poses.find(forward ? "forward" : "backwards");
+        if (pose != cached.poses.end()) activePose = &pose->second;
+    }
+    if (!activePose) {
+        const auto bindPose = cached.poses.find("bindpose");
+        if (bindPose != cached.poses.end()) activePose = &bindPose->second;
+    }
+
+    std::vector<glm::mat4> skinMatrices(cached.boneParents.size(), glm::mat4(1.f));
+    if (activePose && activePose->positions.size() == cached.boneParents.size() &&
+        activePose->rotations.size() == cached.boneParents.size() && cached.poseToBone.size() == cached.boneParents.size()) {
+        skinMatrices = StudioSkinning::BuildSkinMatrices(cached.boneParents, cached.poseToBone,
+            activePose->positions, activePose->rotations);
+    }
+
+    std::vector<glm::vec3> skinnedPositions(cached.positions.size());
+    std::vector<glm::vec3> skinnedNormals(cached.normals.size());
+    for (size_t i = 0; i < cached.positions.size(); ++i) {
+        skinnedPositions[i] = StudioSkinning::SkinPosition(
+            cached.positions[i], cached.boneWeights[i], cached.vertexBones[i], skinMatrices);
+        skinnedNormals[i] = StudioSkinning::SkinNormal(
+            cached.normals[i], cached.boneWeights[i], cached.vertexBones[i], skinMatrices);
+    }
+
+    const glm::mat4 transform = EntityTransform(ent.origin, EntityAngles(ent, entityKeyValues_));
+    glm::mat3 normalTransform = glm::transpose(glm::inverse(glm::mat3(transform)));
+    glm::vec3 baseColor = selection_.IsSelected(ent.id) ? glm::vec3(1.f, 0.58f, 0.28f) : glm::vec3(0.78f, 0.84f, 0.9f);
+    const glm::vec3 lightDir = glm::normalize(glm::vec3(-0.4f, -0.5f, 0.8f));
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+    for (const auto& mesh : cached.meshes) {
+        unsigned int texture = mesh.textureName.empty() ? 0 : GetTextureGL(mesh.textureName);
+        if (texture) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, texture); }
+        else glDisable(GL_TEXTURE_2D);
+        glBegin(GL_TRIANGLES);
+        for (uint32_t index : mesh.indices) {
+            if (index >= skinnedPositions.size()) continue;
+            glm::vec3 normal = glm::normalize(normalTransform * skinnedNormals[index]);
+            float shade = 0.38f + 0.62f * std::max(0.f, glm::dot(normal, lightDir));
+            if (texture) glColor3f(shade, shade, shade);
+            else glColor3f(baseColor.r * shade, baseColor.g * shade, baseColor.b * shade);
+            glTexCoord2f(cached.texcoords[index].x, cached.texcoords[index].y);
+            glm::vec3 position = glm::vec3(transform * glm::vec4(skinnedPositions[index], 1.f));
+            glVertex3fv(glm::value_ptr(position));
+        }
+        glEnd();
+        if (texture) glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glDisable(GL_TEXTURE_2D);
+    return true;
+}
+
 void App::DrawEntity(Viewport& vp, const PlacedEntity& ent) {
     bool selected = selection_.IsSelected(ent.id);
     glm::vec3 o = ent.origin;
-    glm::vec3 ext(16.f);
-    if (ent.className == "trigger_catapult") ext = glm::vec3(32.f, 32.f, 3.f);
-    else if (ent.className.find("door") != std::string::npos) ext = glm::vec3(32.f, 6.f, 48.f);
-    else if (ent.className == "prop_floor_button") ext = glm::vec3(24.f, 24.f, 4.f);
-    else if (ent.className == "prop_button") ext = glm::vec3(10.f, 10.f, 8.f);
-    else if (ent.className.find("funnel") != std::string::npos) ext = glm::vec3(24.f, 24.f, 24.f);
-    else if (ent.className.find("light_bridge") != std::string::npos) ext = glm::vec3(32.f, 8.f, 12.f);
-    else if (ent.className.find("laser") != std::string::npos) ext = glm::vec3(12.f, 12.f, 12.f);
+    const glm::vec3 extent = EntityPreviewExtent(ent);
+    const glm::vec3 angles = EntityAngles(ent, entityKeyValues_);
+    const glm::mat4 previewTransform = EntityTransform(o, angles);
+    const auto previewPoint = [&previewTransform](const glm::vec3& local) {
+        return glm::vec3(previewTransform * glm::vec4(local, 1.f));
+    };
 
-    AABB box;
-    box.AddPoint(o - ext);
-    box.AddPoint(o + ext);
-    auto corners = box.Corners();
+    const auto corners = EntityPreviewCorners(ent, angles);
 
     glDisable(GL_TEXTURE_2D);
-    glDisable(GL_DEPTH_TEST);
-    glLineWidth(selected ? 2.2f : 1.5f);
+    glEnable(GL_DEPTH_TEST);
+    glLineWidth(selected ? 3.f : 2.f);
     if (selected) glColor3f(1.0f, 0.42f, 0.25f);
+    else if (ent.className.find("laser") != std::string::npos) glColor3f(1.f, 0.25f, 0.18f);
+    else if (ent.className == "info_target" && ent.targetname.rfind("faithplate_", 0) == 0)
+        glColor3f(1.f, 0.72f, 0.2f);
+    else if (ent.className.find("door") != std::string::npos) glColor3f(0.85f, 0.85f, 0.9f);
+    else if (ent.className.find("funnel") != std::string::npos) glColor3f(0.1f, 0.85f, 1.f);
+    else if (ent.className.find("light_bridge") != std::string::npos) glColor3f(0.2f, 0.65f, 1.f);
     else glColor3f(0.28f, 0.84f, 0.94f);
     glBegin(GL_LINES);
     for (auto& e : kBoxEdges) {
@@ -2756,6 +3656,98 @@ void App::DrawEntity(Viewport& vp, const PlacedEntity& ent) {
     }
     glEnd();
 
+    if (vp.type() == Viewport::Type::Perspective3D && ent.className == "trigger_catapult") {
+        // Brush entities are easy to miss in a point-entity editor. Outline the
+        // actual trigger volume so users can see what will launch the player.
+        glColor3f(1.f, 0.48f, 0.08f);
+        glLineWidth(selected ? 3.f : 2.f);
+        for (const auto& solid : ent.solids) {
+            const AABB volume = solid.ComputeBounds();
+            if (volume.IsEmpty()) continue;
+            const auto volumeCorners = volume.Corners();
+            glBegin(GL_LINES);
+            for (const auto& edge : kBoxEdges) {
+                glVertex3fv(glm::value_ptr(volumeCorners[edge[0]]));
+                glVertex3fv(glm::value_ptr(volumeCorners[edge[1]]));
+            }
+            glEnd();
+        }
+    }
+
+    if (vp.type() == Viewport::Type::Perspective3D) {
+        const bool hasStudioModel = DrawStudioModel(ent);
+        // Distinct schematic previews make common Portal entities readable
+        // before a full game compile, while retaining the same pick bounds.
+        if (hasStudioModel) {
+            // The real game mesh is the visual; the colored bounds above stay as an editor selection aid.
+        } else if (ent.className.find("door") != std::string::npos) {
+            glColor3f(0.75f, 0.78f, 0.82f);
+            glBegin(GL_LINES);
+            const float width = extent.x * 0.9f;
+            const float height = extent.z * 0.9f;
+            const float depth = -extent.y;
+            for (float x : {-width, width}) {
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(x, depth, -height))));
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(x, depth, height))));
+            }
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-width, depth, -height)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(width, depth, -height))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-width, depth, height)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(width, depth, height))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0.f, depth, -height * 0.9f)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0.f, depth, height * 0.9f))));
+            glEnd();
+        } else if (ent.className == "trigger_catapult") {
+            glColor3f(1.f, 0.55f, 0.16f);
+            glBegin(GL_LINE_LOOP);
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-16, -48, 4)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(16, -48, 4))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(16, 48, 4)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-16, 48, 4))));
+            glEnd();
+            glBegin(GL_LINES);
+            for (float x : {-18.f, 18.f}) for (float y : {-18.f, 18.f}) {
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(x, y, -3))));
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(x * 0.65f, y * 0.65f, 3))));
+            }
+            glEnd();
+        } else if (ent.className.find("button") != std::string::npos) {
+            glColor3f(1.f, 0.78f, 0.22f);
+            glBegin(GL_LINE_LOOP);
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-18, -18, 5)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(18, -18, 5))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(18, 18, 5)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-18, 18, 5))));
+            glEnd();
+        } else if (ent.className.find("laser") != std::string::npos) {
+            glColor3f(1.f, 0.25f, 0.18f);
+            glBegin(GL_LINES);
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-10, 0, 0)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(10, 0, 0))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, -10, 0)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, 10, 0))));
+            glEnd();
+        } else if (ent.className == "prop_portal") {
+            glColor3f(0.25f, 0.6f, 1.f);
+            for (float radius : {12.f, 18.f}) {
+                glBegin(GL_LINE_LOOP);
+                for (int i = 0; i < 32; ++i) {
+                    float a = 6.2831853f * i / 32.f;
+                    glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(cosf(a) * radius, 0, sinf(a) * radius * 2.f))));
+                }
+                glEnd();
+            }
+        } else if (ent.className == "light" || ent.className == "light_spot") {
+            glColor3f(1.f, 0.9f, 0.45f);
+            glBegin(GL_LINES);
+            for (int i = 0; i < 8; ++i) {
+                float a = 6.2831853f * i / 8.f;
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0.f))));
+                glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(cosf(a) * 28.f, sinf(a) * 28.f, (i % 2 ? 18.f : -18.f)))));
+            }
+            glEnd();
+        } else if (ent.className.find("cube") != std::string::npos) {
+            glColor3f(0.55f, 0.8f, 1.f);
+            glBegin(GL_LINES);
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(-12, 0, 0)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(12, 0, 0))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, -12, 0)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, 12, 0))));
+            glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, 0, -12)))); glVertex3fv(glm::value_ptr(previewPoint(glm::vec3(0, 0, 12))));
+            glEnd();
+        }
+    }
+
+    glDisable(GL_DEPTH_TEST);
     glPointSize(6.f);
     glColor3f(selected ? 1.0f : 0.95f, selected ? 0.8f : 0.85f, 0.3f);
     glBegin(GL_POINTS);
@@ -2773,9 +3765,25 @@ void App::RenderPlacementGhost(Viewport& vp) {
     glColor4f(0.25f, 1.0f, 0.9f, 0.9f);
 
     if (placement_.kind == PlacementKind::Entity) {
+        bool modelPreview = false;
+        if (vp.type() == Viewport::Type::Perspective3D) {
+            PlacedEntity ghost;
+            ghost.id = 0;
+            ghost.className = placement_.entityClass;
+            ghost.origin = p;
+            const std::string modelOverride = placement_.entityClass == "trigger_catapult"
+                ? "models/props/faith_plate.mdl" : std::string{};
+            glEnable(GL_DEPTH_TEST);
+            modelPreview = DrawStudioModel(ghost, modelOverride);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_DEPTH_TEST);
+        }
         AABB box;
-        box.AddPoint(p - glm::vec3(16.f));
-        box.AddPoint(p + glm::vec3(16.f));
+        glm::vec3 half(16.f);
+        if (placement_.entityClass == "trigger_catapult") half = glm::vec3(16.f, 48.f, 4.f);
+        else if (modelPreview) half = glm::vec3(24.f);
+        box.AddPoint(p - half);
+        box.AddPoint(p + half);
         auto corners = box.Corners();
         glBegin(GL_LINES);
         for (auto& e : kBoxEdges) {
@@ -2910,16 +3918,23 @@ void App::RenderViewportOverlays(Viewport& vpRef) {
 
         // Entity class labels
         for (const auto& ent : entities_) {
+        const bool faithPlateModel = ent.className == "prop_dynamic" &&
+            ent.targetname.rfind("faithplate_", 0) == 0;
+        if (faithPlateModel) continue;
             glm::vec2 p = vp->ProjectLocal(ent.origin);
             if (p.x < -200.f || p.x > cs.x + 200.f || p.y < -100.f || p.y > cs.y + 100.f) continue;
             ImVec2 tp(sp.x + p.x + 12.f, sp.y + p.y - 16.f);
             if (tp.x < sp.x + 2.f || tp.y < sp.y + 2.f) continue;
-            ImVec2 ts = ImGui::CalcTextSize(ent.className.c_str());
+            const bool faithPlateTarget = ent.className == "info_target" &&
+                ent.targetname.rfind("faithplate_", 0) == 0;
+            const char* label = ent.className == "trigger_catapult" ? "Faith Plate" :
+                (faithPlateTarget ? "Launch target" : ent.className.c_str());
+            ImVec2 ts = ImGui::CalcTextSize(label);
             dl->AddRectFilled(ImVec2(tp.x - 2.f, tp.y - 1.f),
                               ImVec2(tp.x + ts.x + 2.f, tp.y + ts.y + 1.f), IM_COL32(15, 15, 15, 180));
             dl->AddText(tp, selection_.IsSelected(ent.id) ? IM_COL32(255, 180, 90, 255)
                                                           : IM_COL32(120, 220, 235, 255),
-                        ent.className.c_str());
+                        label);
         }
 
         // Selected brush size/material label (first selected brush)
@@ -3047,7 +4062,74 @@ void App::RenderViewports() {
     ImGui::End();
 }
 
+void App::OpenCompileDialog() {
+    if (!currentMapPath_.empty() && !compiling_) {
+        std::string name = currentMapPath_.stem().string();
+        for (char& character : name) {
+            const unsigned char value = static_cast<unsigned char>(character);
+            if (!std::isalnum(value) && character != '_' && character != '-') character = '_';
+        }
+        if (name.empty()) name = "chapter0";
+        snprintf(compileMapName_, sizeof(compileMapName_), "%s", name.c_str());
+    }
+    compileDialogOpen_ = true;
+}
+
+void App::CompleteCompileIfReady() {
+    if (!compiling_ || !compileTask_.valid() ||
+        compileTask_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+
+    try {
+        compileResults_ = compileTask_.get();
+    } catch (const std::exception& error) {
+        compileLog_ += std::string("Compile task failed: ") + error.what() + "\n";
+        compiling_ = false;
+        return;
+    } catch (...) {
+        compileLog_ += "Compile task failed with an unknown error.\n";
+        compiling_ = false;
+        return;
+    }
+    for (const auto& result : compileResults_) {
+        compileLog_ += result.stdoutLog;
+        if (!result.stderrLog.empty()) compileLog_ += "\nSTDERR:\n" + result.stderrLog;
+        compileLog_ += "\n--- exit code: " + std::to_string(result.exitCode) + " ---\n";
+        if (result.leakDetected) {
+            compileLog_ += ">>> LEAK DETECTED: VVIS/VRAD skipped. Seal the map with world brushes; use the .lin pointfile to locate the opening. <<<\n";
+            if (pointfilePath_[0] == '\0') {
+                const auto autoLin = compileWorkDir_ / (activeCompileMapName_ + ".lin");
+                if (std::filesystem::exists(autoLin)) {
+                    pointfile_ = ReadPointfile(autoLin);
+                    snprintf(pointfilePath_, sizeof(pointfilePath_), "%s", autoLin.string().c_str());
+                    compileLog_ += "Pointfile auto-loaded: " + autoLin.string() + "\n";
+                }
+            }
+        }
+    }
+
+    bool succeeded = runVbsp_ && !compileResults_.empty();
+    for (const auto& result : compileResults_)
+        succeeded = succeeded && result.success && !result.leakDetected;
+    if (succeeded) {
+        const auto bsp = compileWorkDir_ / (activeCompileMapName_ + ".bsp");
+        const auto maps = activeCompileGameDir_ / "portal2" / "maps";
+        std::error_code ec;
+        std::filesystem::create_directories(maps, ec);
+        if (!ec) std::filesystem::copy_file(bsp, maps / bsp.filename(),
+            std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            compileLog_ += "Could not publish BSP to Portal 2 maps: " + ec.message() + "\n";
+        } else {
+            compileLog_ += "Published " + (maps / bsp.filename()).string() + "\n";
+            compileLog_ += mapCompiler_.LaunchGame(activeCompileGameDir_, activeCompileMapName_)
+                ? "Game launch requested.\n" : "Game launch failed.\n";
+        }
+    }
+    compiling_ = false;
+}
+
 void App::RenderCompileDialog() {
+    CompleteCompileIfReady();
     if (!compileDialogOpen_) return;
 
     ImGui::SetNextWindowSize(ImVec2(800, 500), ImGuiCond_FirstUseEver);
@@ -3077,11 +4159,13 @@ void App::RenderCompileDialog() {
 
     ImGui::Separator();
     ImGui::Text("Tools:");
+    ImGui::BeginDisabled(compiling_);
     ImGui::Checkbox("vbsp.exe", &runVbsp_);
     ImGui::SameLine();
     ImGui::Checkbox("vvis.exe", &runVvis_);
     ImGui::SameLine();
     ImGui::Checkbox("vrad.exe", &runVrad_);
+    ImGui::EndDisabled();
 
     ImGui::Separator();
     ImGui::Text("Pointfile (Leak Visualizer):");
@@ -3099,7 +4183,15 @@ void App::RenderCompileDialog() {
     }
 
     ImGui::Separator();
-    if (ImGui::Button("Compile", ImVec2(100, 0))) {
+    const bool noCompileToolSelected = !runVbsp_ && !runVvis_ && !runVrad_;
+    ImGui::BeginDisabled(compiling_ || noCompileToolSelected);
+    const bool compileClicked = ImGui::Button("Compile", ImVec2(100, 0));
+    ImGui::EndDisabled();
+    if (noCompileToolSelected) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Select at least one compile tool.");
+    }
+    if (compileClicked) {
         compiling_ = true;
         compileResults_.clear();
         compileLog_ = "";
@@ -3119,10 +4211,18 @@ void App::RenderCompileDialog() {
             // Current Portal 2 tools restrict filesystem writes to the
             // installation tree. VBSP creates its log beside the VMF.
             auto temp = std::filesystem::absolute(portal2Dir_, ec) / "sdk_content" / "maps";
+            if (!ec) std::filesystem::create_directories(temp, ec);
+            if (ec) {
+                compileLog_ = "Cannot create Portal 2 SDK map folder: " + temp.string() + "\n" + ec.message();
+                compiling_ = false;
+                ImGui::End();
+                return;
+            }
             auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
             auto work = temp / ("EasyHammer-" + std::to_string(stamp));
-            if (ec || !std::filesystem::create_directory(work, ec)) {
-                compileLog_ = "Cannot create compile directory inside Portal 2 SDK maps: " + work.string() + "\n" + ec.message();
+            if (!std::filesystem::create_directory(work, ec)) {
+                compileLog_ = "Cannot create compile directory inside Portal 2 SDK maps: " + work.string();
+                if (ec) compileLog_ += "\n" + ec.message();
                 compiling_ = false;
                 ImGui::End();
                 return;
@@ -3160,54 +4260,40 @@ void App::RenderCompileDialog() {
                 }
             }
 
-            compileResults_ = mapCompiler_.RunCompile(
-                portal2Dir_, mapFile, preset,
-                runVbsp_, runVvis_, runVrad_);
-
-            for (const auto& r : compileResults_) {
-                compileLog_ += r.stdoutLog;
-                if (!r.stderrLog.empty()) compileLog_ += "\nSTDERR:\n" + r.stderrLog;
-                compileLog_ += "\n--- exit code: " + std::to_string(r.exitCode) + " ---\n";
-                if (r.leakDetected) {
-                    compileLog_ += ">>> LEAK DETECTED: VVIS/VRAD skipped. Seal the map with world brushes; use the .lin pointfile to locate the opening. <<<\n";
-                    // Auto-load .lin pointfile if not manually set
-                    if (pointfilePath_[0] == '\0') {
-                        std::filesystem::path autoLin =
-                            mapFile.parent_path() / (std::string(compileMapName_) + ".lin");
-                        if (std::filesystem::exists(autoLin)) {
-                            pointfile_ = ReadPointfile(autoLin);
-                            snprintf(pointfilePath_, sizeof(pointfilePath_), "%s",
-                                     autoLin.string().c_str());
-                            compileLog_ += "Pointfile auto-loaded: " + autoLin.string() + "\n";
-                        }
-                    }
-                }
+            activeCompileGameDir_ = portal2Dir_;
+            compileWorkDir_ = work;
+            activeCompileMapName_ = mapName;
+            compileResults_.clear();
+            try {
+                compileTask_ = std::async(std::launch::async,
+                    [this, gameDir = activeCompileGameDir_, mapFile, preset,
+                     runVbsp = runVbsp_, runVvis = runVvis_, runVrad = runVrad_]() {
+                        return mapCompiler_.RunCompile(gameDir, mapFile, preset,
+                            runVbsp, runVvis, runVrad);
+                    });
+                compileLog_ += "Compile started. You can keep editing while the map builds.\n";
+            } catch (const std::exception& error) {
+                compileLog_ += std::string("Could not start compile: ") + error.what() + "\n";
+                compiling_ = false;
             }
-            bool succeeded = runVbsp_ && !compileResults_.empty();
-            for (const auto& r : compileResults_) succeeded = succeeded && r.success && !r.leakDetected;
-            if (succeeded) {
-                auto bsp = work / (mapName + ".bsp");
-                auto maps = portal2Dir_ / "portal2" / "maps";
-                std::filesystem::create_directories(maps, ec);
-                if (!ec) std::filesystem::copy_file(bsp, maps / bsp.filename(),
-                    std::filesystem::copy_options::overwrite_existing, ec);
-                if (ec) {
-                    compileLog_ += "Could not publish BSP to Portal 2 maps: " + ec.message() + "\n";
-                } else {
-                    compileLog_ += "Published " + (maps / bsp.filename()).string() + "\n";
-                    compileLog_ += mapCompiler_.LaunchGame(portal2Dir_, mapName)
-                        ? "Game launch requested.\n" : "Game launch failed.\n";
-                }
-            }
+        } else {
+            compileLog_ = "Set the Portal 2 install folder in Assets before compiling.\n";
+            compiling_ = false;
         }
-        compiling_ = false;
     }
 
     ImGui::SameLine();
+    ImGui::BeginDisabled(compiling_);
     if (ImGui::Button("Launch Game")) {
         if (!portal2Dir_.empty()) {
             mapCompiler_.LaunchGame(portal2Dir_, compileMapName_);
         }
+    }
+    ImGui::EndDisabled();
+
+    if (compiling_) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.95f, 1.f), "Compiling in background...");
     }
 
     ImGui::Separator();
@@ -3299,9 +4385,16 @@ void App::RenderEntityProperties() {
             if (e.id == selectedEntityId_) { selEnt = &e; break; }
         }
         if (selEnt) {
+            const PlacedEntity entityBefore = *selEnt;
+            const auto keyValuesBefore = entityKeyValues_[selectedEntityId_];
+            const auto entitiesBefore = entities_;
+            const auto allKeyValuesBefore = entityKeyValues_;
+            const EntityIO linksBefore = entityIO_;
+            bool commitEntityEdit = false;
             char name[256] = "";
             snprintf(name, sizeof(name), "%s", selEnt->targetname.c_str());
             if (ImGui::InputText("Target name", name, sizeof(name))) selEnt->targetname = name;
+            commitEntityEdit = ImGui::IsItemDeactivatedAfterEdit();
             ImGui::Text("Class: %s", selEnt->className.c_str());
             ImGui::SameLine();
             const char* mode = entitySmartEdit_ ? "SmartEdit" : "Raw KeyValues";
@@ -3310,6 +4403,7 @@ void App::RenderEntityProperties() {
             }
 
             ImGui::SetNextItemWidth(-1.f);
+            bool classChanged = false;
             if (ImGui::BeginCombo("##entityclass", selEnt->className.c_str())) {
                 static const char* presets[] = {
                     "info_null", "info_player_start", "prop_weighted_cube", "prop_floor_button",
@@ -3317,8 +4411,10 @@ void App::RenderEntityProperties() {
                     "trigger_multiple", "trigger_catapult", "prop_portal", "weapon_portalgun"
                 };
                 auto choose = [&](const std::string& name) {
-                    if (ImGui::Selectable(name.c_str(), name == selEnt->className))
+                    if (ImGui::Selectable(name.c_str(), name == selEnt->className)) {
                         ChangeEntityClass(selectedEntityId_, name);
+                        classChanged = true;
+                    }
                 };
                 for (const char* name : presets) choose(name);
                 if (fgdLoaded_) {
@@ -3327,7 +4423,42 @@ void App::RenderEntityProperties() {
                 }
                 ImGui::EndCombo();
             }
+            commitEntityEdit = commitEntityEdit || classChanged;
+            // Changing into trigger_catapult adds its visual prop, which may
+            // reallocate the entity vector. Rebind before drawing the rest of
+            // the properties panel.
+            selEnt = nullptr;
+            for (auto& entity : entities_) if (entity.id == selectedEntityId_) {
+                selEnt = &entity;
+                break;
+            }
+            if (!selEnt) return;
             RenderConnections(selEnt->id);
+            if (selEnt->className == "trigger_catapult") {
+                const uint32_t targetId = FaithPlateTargetId(entities_, entityKeyValues_, selEnt->id);
+                for (auto& target : entities_) if (target.id == targetId && target.className == "info_target") {
+                    glm::vec3 offset = target.origin - selEnt->origin;
+                    ImGui::TextUnformatted("Launch target");
+                    ImGui::SetNextItemWidth(-1.f);
+                    if (ImGui::DragFloat3("Offset XYZ##faithplate_target", &offset.x, 8.f, -4096.f, 4096.f, "%.0f")) {
+                        target.origin = selEnt->origin + offset;
+                        char origin[96];
+                        std::snprintf(origin, sizeof(origin), "%.2f %.2f %.2f",
+                            target.origin.x, target.origin.y, target.origin.z);
+                        auto& targetKvs = entityKeyValues_[target.id];
+                        bool foundOrigin = false;
+                        for (auto& kv : targetKvs) if (kv.first == "origin") {
+                            kv.second = origin;
+                            foundOrigin = true;
+                            break;
+                        }
+                        if (!foundOrigin) targetKvs.emplace_back("origin", origin);
+                    }
+                    commitEntityEdit = ImGui::IsItemDeactivatedAfterEdit() || commitEntityEdit;
+                    ImGui::TextDisabled("Move the destination relative to the plate. The 3D marker and VMF target follow.");
+                    break;
+                }
+            }
             auto& kvs = entityKeyValues_[selectedEntityId_];
 
             if (entitySmartEdit_ && fgdLoaded_ && FindEntity(fgdDoc_, selEnt->className)) {
@@ -3353,6 +4484,7 @@ void App::RenderEntityProperties() {
                             }
                             if (!found) kvs.emplace_back(f.name, buf);
                         }
+                        commitEntityEdit = ImGui::IsItemDeactivatedAfterEdit() || commitEntityEdit;
                         if (!f.description.empty() && ImGui::IsItemHovered()) {
                             ImGui::SetTooltip("%s", f.description.c_str());
                         }
@@ -3369,9 +4501,10 @@ void App::RenderEntityProperties() {
                     kvs.emplace_back(newKey, newVal);
                     newKey[0] = '\0';
                     newVal[0] = '\0';
+                    commitEntityEdit = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Clear")) { kvs.clear(); }
+                if (ImGui::Button("Clear")) { kvs.clear(); commitEntityEdit = true; }
 
                 for (size_t i = 0; i < kvs.size(); ) {
                     auto& kv = kvs[i];
@@ -3380,14 +4513,62 @@ void App::RenderEntityProperties() {
                     strncpy(kb, kv.first.c_str(), sizeof(kb) - 1);
                     strncpy(vb, kv.second.c_str(), sizeof(vb) - 1);
                     ImGui::InputText("##k", kb, IM_ARRAYSIZE(kb));
+                    commitEntityEdit = ImGui::IsItemDeactivatedAfterEdit() || commitEntityEdit;
                     ImGui::SameLine();
                     ImGui::InputText("##v", vb, IM_ARRAYSIZE(vb));
+                    commitEntityEdit = ImGui::IsItemDeactivatedAfterEdit() || commitEntityEdit;
                     kv.first = kb;
                     kv.second = vb;
                     ImGui::SameLine();
-                    if (ImGui::Button("X")) { kvs.erase(kvs.begin() + i); ImGui::PopID(); continue; }
+                    if (ImGui::Button("X")) {
+                        kvs.erase(kvs.begin() + i);
+                        commitEntityEdit = true;
+                        ImGui::PopID();
+                        continue;
+                    }
                     ImGui::PopID();
                     ++i;
+                }
+            }
+
+            if (commitEntityEdit) {
+                const PlacedEntity entityAfter = *selEnt;
+                const auto keyValuesAfter = kvs;
+                const bool changed = entityBefore.className != entityAfter.className ||
+                    entityBefore.targetname != entityAfter.targetname ||
+                    keyValuesBefore != keyValuesAfter || classChanged ||
+                    entitiesBefore.size() != entities_.size() ||
+                    allKeyValuesBefore != entityKeyValues_;
+                if (changed) {
+                    const auto entitiesAfter = entities_;
+                    const auto allKeyValuesAfter = entityKeyValues_;
+                    const EntityIO linksAfter = entityIO_;
+                    auto apply = [this](const std::vector<PlacedEntity>& entities,
+                                        const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& values,
+                                        const EntityIO& links) {
+                        entities_ = entities;
+                        entityKeyValues_ = values;
+                        entityIO_ = links;
+                        bool selectionExists = false;
+                        for (const auto& current : entities_) if (current.id == selectedEntityId_) {
+                            selectedEntityClass_ = current.className;
+                            selectionExists = true;
+                            break;
+                        }
+                        if (!selectionExists) {
+                            selectedEntityId_ = 0;
+                            selectedEntityClass_.clear();
+                        }
+                    };
+                    undoStack_.Push(std::make_unique<LambdaCommand<
+                        std::function<void()>, std::function<void()>>>(
+                        [apply, entitiesAfter, allKeyValuesAfter, linksAfter]() {
+                            apply(entitiesAfter, allKeyValuesAfter, linksAfter);
+                        },
+                        [apply, entitiesBefore, allKeyValuesBefore, linksBefore]() {
+                            apply(entitiesBefore, allKeyValuesBefore, linksBefore);
+                        },
+                        "Edit Entity Properties"));
                 }
             }
         }
@@ -3716,6 +4897,14 @@ void App::RenderStatusBar() {
                            modeName, toolName, gridSnap_, vpName[0] ? vpName : "-",
                            brushes_.size(), entities_.size(), selection_.Count(), ImGui::GetIO().Framerate);
     }
+    if (!mapStatus_.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|  %s", mapStatus_.c_str());
+    }
+    if (compiling_) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.95f, 1.f), "|  Compiling map in background...");
+    }
     ImGui::End();
     ImGui::PopStyleVar(3);
 }
@@ -3738,7 +4927,7 @@ void App::ShowOpenDialog() {
         if (dot != std::string::npos) {
             std::string extension = ext.substr(dot);
             std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            if (extension == ".vmf") LoadVMF(selected);
+            if (extension == ".vmf") RequestOpenMap(selected);
             else if (extension == ".fgd") {
                 fgdDoc_ = ParseFGD(selected);
                 fgdLoaded_ = !fgdDoc_.entities.empty();
@@ -3758,19 +4947,101 @@ void App::ShowSaveDialog() {
     ofn.hwndOwner = EditorDialogOwner(window_);
     ofn.lpstrFilter = "VMF Files (*.vmf)\0*.vmf\0All Files (*.*)\0*.*\0";
     char selected[4096] = {};
-    snprintf(selected, sizeof(selected), "%s", filePath_);
+    const std::string initialPath = currentMapPath_.empty() ? std::string(filePath_) : currentMapPath_.string();
+    snprintf(selected, sizeof(selected), "%s", initialPath.c_str());
     ofn.lpstrFile = selected;
     ofn.nMaxFile = sizeof(selected);
     ofn.lpstrDefExt = "vmf";
     ofn.lpstrTitle = "Save VMF";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if (GetSaveFileNameA(&ofn)) {
-        if (SaveVMF(selected)) snprintf(filePath_, sizeof(filePath_), "%s", selected);
+        if (SaveVMF(selected)) {
+            SetCurrentMapPath(selected);
+            mapStatus_ = "Saved " + currentMapPath_.filename().string();
+        } else {
+            mapStatus_ = "Save failed: " + std::string(selected);
+        }
     }
 #else
+    if (!currentMapPath_.empty()) snprintf(filePath_, sizeof(filePath_), "%s", currentMapPath_.string().c_str());
     saveFileDialog_ = true;
     ImGui::OpenPopup("Save VMF");
 #endif
+}
+
+void App::RequestNewMap() {
+    pendingOpenPath_.clear();
+    if (brushes_.empty() && entities_.empty()) {
+        NewMap();
+        return;
+    }
+    pendingMapAction_ = PendingMapAction::New;
+    replaceMapPrompt_ = true;
+}
+
+void App::RequestOpenMap(const std::filesystem::path& path) {
+    if (brushes_.empty() && entities_.empty()) {
+        if (!LoadVMF(path)) mapStatus_ = "Could not open " + path.string();
+        return;
+    }
+    pendingMapAction_ = PendingMapAction::Open;
+    pendingOpenPath_ = path;
+    replaceMapPrompt_ = true;
+}
+
+void App::ConfirmPendingMapAction() {
+    const PendingMapAction action = pendingMapAction_;
+    const std::filesystem::path path = pendingOpenPath_;
+    pendingMapAction_ = PendingMapAction::None;
+    pendingOpenPath_.clear();
+    replaceMapPrompt_ = false;
+    ImGui::CloseCurrentPopup();
+    if (action == PendingMapAction::New) NewMap();
+    else if (action == PendingMapAction::Open && !LoadVMF(path))
+        mapStatus_ = "Could not open " + path.string();
+}
+
+void App::NewMap() {
+    brushes_.clear();
+    entities_.clear();
+    entityIO_.Clear();
+    selection_.Clear();
+    entityKeyValues_.clear();
+    selectedEntityId_ = 0;
+    selectedBrushId_ = 0;
+    nextBrushId_ = 1;
+    undoStack_.Clear();
+    CancelPlacement();
+    gizmo_ = GizmoState{};
+    snprintf(compileMapName_, sizeof(compileMapName_), "%s", "chapter0");
+    SetCurrentMapPath({});
+    mapStatus_ = "New map";
+    CreateStarterRoom();
+}
+
+void App::SetCurrentMapPath(const std::filesystem::path& path) {
+    currentMapPath_ = path.empty() ? std::filesystem::path{} : path.lexically_normal();
+    if (currentMapPath_.empty()) {
+        snprintf(filePath_, sizeof(filePath_), "%s", "untitled.vmf");
+        if (window_) SDL_SetWindowTitle(window_, "Untitled - EasyHammer");
+        return;
+    }
+    const std::string value = currentMapPath_.string();
+    snprintf(filePath_, sizeof(filePath_), "%s", value.c_str());
+    const std::string title = currentMapPath_.filename().string() + " - EasyHammer";
+    if (window_) SDL_SetWindowTitle(window_, title.c_str());
+}
+
+void App::SaveCurrentMap() {
+    if (currentMapPath_.empty()) {
+        saveFileDialog_ = true;
+        return;
+    }
+    if (SaveVMF(currentMapPath_)) {
+        mapStatus_ = "Saved " + currentMapPath_.filename().string();
+    } else {
+        mapStatus_ = "Save failed: " + currentMapPath_.string();
+    }
 }
 
 void App::CreateBoxBrush(const glm::vec3& minPIn, const glm::vec3& maxPIn, const std::string& material) {
@@ -3804,6 +5075,138 @@ void App::CreateBoxBrush(const glm::vec3& minPIn, const glm::vec3& maxPIn, const
             selection_.Deselect(brushId);
         },
         "Create Brush"));
+}
+
+void App::CreateStarterRoom() {
+    // A compact, sealed Portal 2-sized chamber keeps the first launch useful
+    // and gives the user a safe map to learn the four-view workflow on.
+    const std::string material = "concrete/concrete_bts_modular_wall001a";
+    undoStack_.BeginGroup("Create Starter Chamber");
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, -16.f), glm::vec3(256.f, 256.f, 0.f), material);
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, 256.f), glm::vec3(256.f, 256.f, 272.f), material);
+    CreateBoxBrush(glm::vec3(-256.f, -256.f, 0.f), glm::vec3(-240.f, 256.f, 256.f), material);
+    CreateBoxBrush(glm::vec3(240.f, -256.f, 0.f), glm::vec3(256.f, 256.f, 256.f), material);
+    CreateBoxBrush(glm::vec3(-240.f, -256.f, 0.f), glm::vec3(240.f, -240.f, 256.f), material);
+    CreateBoxBrush(glm::vec3(-240.f, 240.f, 0.f), glm::vec3(240.f, 256.f, 256.f), material);
+    const uint32_t playerStartId = AddEntity(glm::vec3(0.f, 0.f, 64.f), "info_player_start");
+    const uint32_t lightId = AddEntity(glm::vec3(0.f, 0.f, 220.f), "light");
+    AddEntity(glm::vec3(-144.f, 0.f, 8.f), "prop_floor_button");
+    AddEntity(glm::vec3(0.f, 144.f, 20.f), "prop_physics");
+    AddEntity(glm::vec3(0.f, -144.f, 64.f), "prop_testchamber_door");
+    AddEntity(glm::vec3(144.f, 0.f, 8.f), "trigger_catapult");
+    AddEntity(glm::vec3(-144.f, 144.f, 64.f), "env_portal_laser");
+    AddEntity(glm::vec3(144.f, 144.f, 64.f), "prop_tractor_beam");
+    AddEntity(glm::vec3(-144.f, -144.f, 64.f), "prop_wall_projector");
+    std::vector<PlacedEntity> starterEntities;
+    std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> starterKeyValues;
+    std::vector<uint32_t> starterIds;
+    for (const auto& entity : entities_) {
+        starterEntities.push_back(entity);
+        starterIds.push_back(entity.id);
+        if (auto it = entityKeyValues_.find(entity.id); it != entityKeyValues_.end())
+            starterKeyValues.emplace(entity.id, it->second);
+    }
+    auto firstApply = std::make_shared<bool>(true);
+    undoStack_.Push(std::make_unique<LambdaCommand<
+        std::function<void()>, std::function<void()>>>(
+        [this, starterEntities, starterKeyValues, firstApply]() {
+            // AddEntity above applies the initial state. Later executions restore
+            // these exact entities and defaults after an Undo.
+            if (*firstApply) {
+                *firstApply = false;
+                return;
+            }
+            for (const auto& entity : starterEntities) {
+                const bool present = std::any_of(entities_.begin(), entities_.end(),
+                    [&entity](const PlacedEntity& existing) { return existing.id == entity.id; });
+                if (!present) entities_.push_back(entity);
+                if (auto it = starterKeyValues.find(entity.id); it != starterKeyValues.end())
+                    entityKeyValues_[entity.id] = it->second;
+            }
+            if (!starterEntities.empty()) {
+                selectedEntityId_ = starterEntities.back().id;
+                selection_.Clear();
+                selection_.Select(selectedEntityId_);
+            }
+        },
+        [this, starterIds]() {
+            for (uint32_t id : starterIds) RemoveEntity(id);
+        },
+        "Add Starter Entities"));
+    undoStack_.EndGroup();
+    FrameMap();
+    fprintf(stderr, "Created starter chamber with all curated testing entities.\n");
+}
+
+void App::FrameSelection() {
+    if (!vp3D_ || selection_.Count() == 0) return;
+    glm::vec3 center(0.f);
+    float radius = 64.f;
+    bool found = false;
+    const uint32_t id = *selection_.GetSelected().begin();
+    for (const auto& brush : brushes_) if (brush.id == id) {
+        AABB bounds = brush.ComputeBounds();
+        if (!bounds.IsEmpty()) { center = bounds.Center(); radius = glm::length(bounds.max - bounds.min) * 0.5f; found = true; }
+        break;
+    }
+    if (!found) for (const auto& ent : entities_) if (ent.id == id) { center = ent.origin; found = true; break; }
+    if (!found) return;
+    glm::vec3 forward = vp3D_->target - vp3D_->eye;
+    if (glm::length(forward) < 0.001f) forward = glm::vec3(1.f, 1.f, -0.5f);
+    forward = glm::normalize(forward);
+    float distance = std::clamp(radius * 2.8f, 256.f, 4096.f);
+    vp3D_->target = center;
+    vp3D_->eye = center - forward * distance;
+    vp3D_->yaw = glm::degrees(std::atan2(forward.y, forward.x));
+    vp3D_->pitch = glm::degrees(std::asin(forward.z));
+}
+
+void App::FrameMap() {
+    if (!vp3D_) return;
+    AABB bounds;
+    for (const auto& brush : brushes_) {
+        const AABB brushBounds = brush.ComputeBounds();
+        if (!brushBounds.IsEmpty()) {
+            bounds.AddPoint(brushBounds.min);
+            bounds.AddPoint(brushBounds.max);
+        }
+    }
+    for (const auto& entity : entities_) {
+        for (const auto& corner : EntityPreviewCorners(entity, EntityAngles(entity, entityKeyValues_)))
+            bounds.AddPoint(corner);
+        for (const auto& solid : entity.solids) {
+            const AABB solidBounds = solid.ComputeBounds();
+            if (!solidBounds.IsEmpty()) {
+                bounds.AddPoint(solidBounds.min);
+                bounds.AddPoint(solidBounds.max);
+            }
+        }
+    }
+    if (bounds.IsEmpty()) return;
+
+    const glm::vec3 center = bounds.Center();
+    const glm::vec3 size = glm::max(bounds.Size(), glm::vec3(64.f));
+    glm::vec3 forward = vp3D_->target - vp3D_->eye;
+    if (glm::length(forward) < 0.001f) forward = glm::vec3(1.f, 1.f, -0.5f);
+    forward = glm::normalize(forward);
+    const float distance = std::clamp(glm::length(size) * 0.9f, 256.f, 12000.f);
+    vp3D_->target = center;
+    vp3D_->eye = center - forward * distance;
+    vp3D_->yaw = glm::degrees(std::atan2(forward.y, forward.x));
+    vp3D_->pitch = glm::degrees(std::asin(forward.z));
+
+    auto frameOrtho = [](Viewport* vp, float centerX, float centerY,
+                         float spanX, float spanY) {
+        if (!vp) return;
+        const ImVec2 content = vp->contentSize();
+        const float aspect = content.y > 1.f ? content.x / content.y : 1.f;
+        vp->pan = glm::vec2(centerX, centerY);
+        vp->orthoSize = std::clamp(std::max(spanY, spanX / std::max(aspect, 0.1f)) * 1.2f,
+                                   128.f, 8192.f);
+    };
+    frameOrtho(vpTop_.get(), center.x, center.y, size.x, size.y);
+    frameOrtho(vpFront_.get(), center.y, center.z, size.y, size.z);
+    frameOrtho(vpSide_.get(), center.x, center.z, size.x, size.z);
 }
 
 void App::CommitBlockBrush() {
@@ -3877,6 +5280,9 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     }
     if (!world) {
         nextBrushId_ = 1;
+        SetCurrentMapPath(path);
+        mapStatus_ = "Opened " + currentMapPath_.filename().string();
+        FrameMap();
         return true;
     }
 
@@ -3921,6 +5327,26 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     std::vector<const KVElement*> entityElements = FindChildren(*world, "entity");
     for (const auto& root : doc.root) if (root.key == "entity") entityElements.push_back(&root);
     std::vector<IOLink> pendingLinks;
+    auto readSolid = [this](const KVElement& solid, uint32_t id) {
+        Brush brush(id);
+        for (const auto* side : FindChildren(solid, "side")) {
+            std::string planeStr = side->value;
+            if (const KVElement* pe = FindChild(*side, "plane"); pe && !pe->value.empty()) planeStr = pe->value;
+            glm::vec3 a, b, c;
+            if (!ParsePlaneTriple(planeStr, a, b, c)) continue;
+            glm::vec3 n = glm::cross(c - a, b - a);
+            if (glm::length(n) < 1e-8f) continue;
+            n = glm::normalize(n);
+            brush.planes.emplace_back(n, glm::dot(n, a));
+            std::string material = "tools/toolstrigger";
+            if (const KVElement* me = FindChild(*side, "material"); me && !me->value.empty()) material = me->value;
+            brush.faceTextures.push_back(std::move(material));
+        }
+        if (brush.planes.size() >= 4 && brush.ComputeBounds().IsEmpty()) {
+            for (auto& plane : brush.planes) { plane.normal = -plane.normal; plane.dist = -plane.dist; }
+        }
+        return brush;
+    };
     for (const auto& entElem : entityElements) {
         PlacedEntity ent;
         ent.id = nextId++;
@@ -3928,6 +5354,11 @@ bool App::LoadVMF(const std::filesystem::path& path) {
         bool hasOrigin = false;
         auto& kvs = entityKeyValues_[ent.id];
         for (const auto& kv : entElem->children) {
+            if (kv.key == "solid") {
+                Brush solid = readSolid(kv, nextId++);
+                if (!solid.ComputeBounds().IsEmpty()) ent.solids.push_back(std::move(solid));
+                continue;
+            }
             if (kv.key == "connections") {
                 for (const auto& output : kv.children) {
                     IOLink link;
@@ -3966,32 +5397,32 @@ bool App::LoadVMF(const std::filesystem::path& path) {
     nextBrushId_ = nextId;
     maxId = nextId;
     (void)maxId;
+    std::vector<uint32_t> catapultIds;
+    for (const auto& entity : entities_)
+        if (entity.className == "trigger_catapult") catapultIds.push_back(entity.id);
+    size_t repairedFaithPlates = 0;
+    for (uint32_t id : catapultIds)
+        if (EnsureFaithPlateAssembly(id)) ++repairedFaithPlates;
     fprintf(stderr, "Loaded VMF: %zu brushes, %zu entities from %s\n",
             brushes_.size(), entities_.size(), path.string().c_str());
+    SetCurrentMapPath(path);
+    mapStatus_ = "Opened " + currentMapPath_.filename().string();
+    if (repairedFaithPlates > 0)
+        mapStatus_ += " (repaired " + std::to_string(repairedFaithPlates) +
+            " Faith Plate(s); press Ctrl+S to keep the repairs)";
+    FrameMap();
     return true;
 }
 
 bool App::SaveVMF(const std::filesystem::path& path) {
     KVDocument doc;
-
-    KVElement worldElem("world", "");
-    worldElem.children.emplace_back("id", std::to_string(nextBrushId_));
-    worldElem.children.emplace_back("classname", "worldspawn");
-    worldElem.children.emplace_back("mapversion", "100");
-    worldElem.children.emplace_back("worldlight", "0");
-    worldElem.children.emplace_back("skybox", "sky_dust/01");
-    worldElem.children.emplace_back("clipnode", "0");
-
-    uint32_t sideId = nextBrushId_ + 1;
-    for (const auto& brush : brushes_) {
+    auto addSolidSides = [this](KVElement& owner, const Brush& brush, uint32_t& sideId) {
         KVElement solid("solid", "");
         solid.children.emplace_back("id", std::to_string(brush.id));
         for (size_t i = 0; i < brush.planes.size(); ++i) {
             auto face = brush.FaceVertices(i);
             if (face.size() < 3) continue;
-            const auto& a = face[0];
-            const auto& b = face[2];
-            const auto& c = face[1];
+            const auto& a = face[0]; const auto& b = face[2]; const auto& c = face[1];
             char plane[256];
             snprintf(plane, sizeof(plane), "(%.4f %.4f %.4f) (%.4f %.4f %.4f) (%.4f %.4f %.4f)",
                 a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z);
@@ -4008,7 +5439,20 @@ bool App::SaveVMF(const std::filesystem::path& path) {
             side.children.emplace_back("smoothing", "0");
             solid.children.push_back(std::move(side));
         }
-        worldElem.children.push_back(std::move(solid));
+        owner.children.push_back(std::move(solid));
+    };
+
+    KVElement worldElem("world", "");
+    worldElem.children.emplace_back("id", std::to_string(nextBrushId_));
+    worldElem.children.emplace_back("classname", "worldspawn");
+    worldElem.children.emplace_back("mapversion", "100");
+    worldElem.children.emplace_back("worldlight", "0");
+    worldElem.children.emplace_back("skybox", "sky_dust/01");
+    worldElem.children.emplace_back("clipnode", "0");
+
+    uint32_t sideId = nextBrushId_ + 1;
+    for (const auto& brush : brushes_) {
+        addSolidSides(worldElem, brush, sideId);
     }
     doc.root.push_back(std::move(worldElem));
 
@@ -4027,6 +5471,7 @@ bool App::SaveVMF(const std::filesystem::path& path) {
                 elem.children.emplace_back(kv.first, kv.second);
             }
         }
+        for (const auto& solid : ent.solids) addSolidSides(elem, solid, sideId);
         KVElement connections("connections", "");
         for (const auto& link : entityIO_.links()) {
             if (link.srcEntityId != ent.id || !link.enabled) continue;
@@ -4056,6 +5501,40 @@ void App::Run() {
         RenderConnectionGraph();
         RenderTextureApplier();
 
+        if (replaceMapPrompt_ && !ImGui::IsPopupOpen("Replace Current Map"))
+            ImGui::OpenPopup("Replace Current Map");
+        ImGui::SetNextWindowSize(ImVec2(430.f, 0.f), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal("Replace Current Map", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (pendingMapAction_ == PendingMapAction::Open)
+                ImGui::TextWrapped("The current map has content. Save it with Ctrl+S first, or discard it to open:\n%s",
+                                   pendingOpenPath_.string().c_str());
+            else
+                ImGui::TextWrapped("The current map has content. Save it with Ctrl+S first, or discard it and start a new map.");
+            if (ImGui::Button("Save map", ImVec2(90.f, 0.f))) {
+                pendingMapAction_ = PendingMapAction::None;
+                pendingOpenPath_.clear();
+                replaceMapPrompt_ = false;
+                ImGui::CloseCurrentPopup();
+                SaveCurrentMap();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Discard and continue", ImVec2(170.f, 0.f))) {
+                ConfirmPendingMapAction();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100.f, 0.f))) {
+                pendingMapAction_ = PendingMapAction::None;
+                pendingOpenPath_.clear();
+                replaceMapPrompt_ = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        } else if (!replaceMapPrompt_) {
+            pendingMapAction_ = PendingMapAction::None;
+            pendingOpenPath_.clear();
+        }
+
 #ifdef _WIN32
         if (openFileDialog_) { openFileDialog_ = false; ShowOpenDialog(); }
         if (saveFileDialog_) { saveFileDialog_ = false; ShowSaveDialog(); }
@@ -4077,7 +5556,10 @@ void App::Run() {
                 size_t dot = p.rfind('.');
                 if (dot != std::string::npos) {
                     std::string ext = p.substr(dot);
-                    if (ext == ".vmf") LoadVMF(p);
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                if (ext == ".vmf") {
+                    RequestOpenMap(p);
+                }
                     else if (ext == ".fgd") {
                         fgdDoc_ = ParseFGD(p);
                         fgdLoaded_ = !fgdDoc_.entities.empty();
@@ -4102,7 +5584,14 @@ void App::Run() {
             ImGui::InputText("##savepath", filePath_, IM_ARRAYSIZE(filePath_));
             bool enter = ImGui::IsWindowAppearing() == false && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
             if (ImGui::Button("Save", ImVec2(100, 0)) || enter) {
-                SaveVMF(filePath_);
+                std::filesystem::path targetPath(filePath_);
+                if (targetPath.extension().empty()) targetPath += ".vmf";
+                if (SaveVMF(targetPath)) {
+                    SetCurrentMapPath(targetPath);
+                    mapStatus_ = "Saved " + currentMapPath_.filename().string();
+                } else {
+                    mapStatus_ = "Save failed: " + targetPath.string();
+                }
                 saveFileDialog_ = false;
                 ImGui::CloseCurrentPopup();
             }

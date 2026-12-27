@@ -56,10 +56,10 @@ class PrefabResult:
 # --------------------------------------------------------------------------- #
 
 def simple_room(origin: Vec3 = Vec3(0, 0, 0), size: Vec3 = Vec3(512, 512, 512)) -> PrefabResult:
-    """A sealed testing-chamber room with skybox texture."""
+    """A sealed testing-chamber room with a concrete wall texture."""
     minp = origin
     maxp = Vec3(origin.x + size.x, origin.y + size.y, origin.z + size.z)
-    b = _box(minp, maxp, "tools/toolsskybox")
+    b = _box(minp, maxp, "concrete/concrete_bts_modular_wall001a")
     # make interior faces nodraw except floor
     return PrefabResult(brushes=[b], entities=[])
 

@@ -46,7 +46,7 @@ private:
     struct Entry {
         uint16_t archiveIndex = 0x7fff;  // 0x7fff = stored in the _dir file
         uint32_t offset = 0;             // relative to file data section / archive start
-        uint32_t length = 0;             // total length including preload bytes
+        uint32_t length = 0;             // bytes stored in the archive, excluding preload bytes
         std::vector<unsigned char> preload;
     };
 

@@ -2,6 +2,8 @@
 #include "test_editor.cpp"
 #include "test_vmf.cpp"
 #include "test_pointfile.cpp"
+#include "test_studio_skinning.cpp"
+#include "test_vpk.cpp"
 
 int main() {
     int failed = 0;
@@ -28,6 +30,14 @@ int main() {
     printf("\n=== Editor Tests ===\n");
     if (!test_connection_roundtrip()) failed++;
     if (!test_rotated_brush()) failed++;
+
+    printf("\n=== Studio Model Skinning Tests ===\n");
+    if (!test_studio_bind_pose_skinning()) failed++;
+    if (!test_studio_animated_pose_skinning()) failed++;
+    if (!test_studio_compressed_quat64()) failed++;
+
+    printf("\n=== VPK Tests ===\n");
+    if (!test_vpk_preload_entries()) failed++;
 
     printf("\n=== Results: %d failed ===\n", failed);
     return failed ? 1 : 0;

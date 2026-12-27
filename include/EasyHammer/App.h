@@ -18,11 +18,13 @@
 #include <imgui.h>
 
 #include <memory>
+#include <array>
 #include <vector>
 #include <map>
 #include <unordered_map>
 #include <string>
 #include <filesystem>
+#include <future>
 #include <glm/glm.hpp>
 
 // Active editing tool
@@ -70,6 +72,8 @@ public:
         std::string className;
         glm::vec3 origin = glm::vec3(0.f);
         std::string targetname;
+        // Brush entities such as trigger_catapult must export a solid VMF volume.
+        std::vector<Brush> solids;
     };
 
     App();
@@ -123,19 +127,31 @@ private:
     void DrawBrush2D(Brush& brush, Viewport& vp);
     void DrawBrush3D(Brush& brush, Viewport& vp);
     void DrawEntity(Viewport& vp, const PlacedEntity& ent);
+    bool DrawStudioModel(const PlacedEntity& ent, const std::string& modelOverride = {});
+    std::string ResolveEntityModel(const PlacedEntity& ent) const;
     void RenderPlacementGhost(Viewport& vp);
 
     // File dialogs
     void ShowOpenDialog();
     void ShowSaveDialog();
+    void RequestNewMap();
+    void RequestOpenMap(const std::filesystem::path& path);
+    void ConfirmPendingMapAction();
+    void NewMap();
+    void SaveCurrentMap();
+    void SetCurrentMapPath(const std::filesystem::path& path);
 
     // Block tool: create a brush from the current drag rectangle
     void CommitBlockBrush();
     bool UpdateBlockToolInteraction();
     void CreateBoxBrush(const glm::vec3& minP, const glm::vec3& maxP, const std::string& material);
+    void CreateStarterRoom();
+    void FrameSelection();
+    void FrameMap();
 
     // Portal 2 asset loading
     void AutoDetectPortal2();
+    bool SetPortal2Path(const std::filesystem::path& path);
     void LoadFGD();
     void LoadTextures();
     void RenderAssetBrowser();
@@ -150,6 +166,7 @@ private:
     Viewport* HoveredViewport();
     Viewport* ViewportOfType(Viewport::Type t);
     glm::vec3 MouseToWorldOnPlane(const glm::vec2& local, const Viewport& vp) const;
+    glm::vec3 MouseToWorldForPlacement(const glm::vec2& local, const Viewport& vp) const;
     glm::vec3 SnapToGrid(const glm::vec3& p) const;
     glm::vec3 PlacementPosition() const;
     uint32_t PickEntity(Viewport& vp, const glm::vec2& local, float threshold) const;
@@ -171,8 +188,11 @@ private:
     void RenderPointfileLeaks(Viewport& vp);
     void RenderCordonBounds(Viewport& vp);
     void RenderCompileDialog();
+    void CompleteCompileIfReady();
+    void OpenCompileDialog();
     void PlaceEntityAt(const glm::vec3& origin, const std::string& className);
     uint32_t AddEntity(const glm::vec3& origin, const std::string& className);
+    bool EnsureFaithPlateAssembly(uint32_t triggerId, bool enablePlayerAndPhysics = false);
     void RemoveEntity(uint32_t id);
     // Change an existing placed entity's class (e.g. blank -> door) and
     // re-initialize its keyvalues from the FGD. Used by the blank entity
@@ -183,7 +203,7 @@ private:
     // Transform gizmo mode: translate (move) or rotate (spin around an axis)
     enum class GizmoMode { Translate, Rotate, Scale };
     // Transform gizmo (translate + rotate) -- Milestone 2
-    enum class GizmoAxis { None, X, Y, Z };
+    enum class GizmoAxis { None, X, Y, Z, Uniform };
     bool UpdateGizmoInteraction();
     void MoveBrushTo(uint32_t id, const glm::vec3& center);
     void MoveEntityTo(uint32_t id, const glm::vec3& pos);
@@ -317,6 +337,22 @@ private:
     // Per-entity raw keyvalue storage (key -> value)
     std::map<uint32_t, std::vector<std::pair<std::string, std::string>>> entityKeyValues_;
 
+    struct CachedStudioModel {
+        bool attempted = false;
+        struct Mesh { std::vector<uint32_t> indices; std::string textureName; };
+        struct Pose { std::vector<glm::vec3> positions; std::vector<glm::vec4> rotations; };
+        std::vector<glm::vec3> positions;
+        std::vector<glm::vec3> normals;
+        std::vector<glm::vec2> texcoords;
+        std::vector<std::array<float, 3>> boneWeights;
+        std::vector<std::array<int8_t, 3>> vertexBones;
+        std::vector<int> boneParents;
+        std::vector<glm::mat4> poseToBone;
+        std::unordered_map<std::string, Pose> poses;
+        std::vector<Mesh> meshes;
+    };
+    std::unordered_map<std::string, CachedStudioModel> studioModelCache_;
+
     // --- Placed entities (Milestone 4) ---
     std::vector<PlacedEntity> entities_;
     EntityIO entityIO_;
@@ -331,8 +367,12 @@ private:
 
     // --- Compile / Run Map (Milestone 4) ---
     MapCompiler mapCompiler_;
+    std::future<std::vector<CompileResult>> compileTask_;
     bool compileDialogOpen_ = false;
     bool compiling_ = false;
+    std::filesystem::path activeCompileGameDir_;
+    std::filesystem::path compileWorkDir_;
+    std::string activeCompileMapName_;
     std::vector<CompileResult> compileResults_;
     std::string compileLog_;
     char compileMapName_[64] = "chapter0";
@@ -353,4 +393,10 @@ private:
     bool openFileDialog_ = false;
     bool saveFileDialog_ = false;
     char filePath_[512] = "untitled.vmf";
+    std::filesystem::path currentMapPath_;
+    std::string mapStatus_ = "New map";
+    enum class PendingMapAction { None, New, Open };
+    PendingMapAction pendingMapAction_ = PendingMapAction::None;
+    std::filesystem::path pendingOpenPath_;
+    bool replaceMapPrompt_ = false;
 };

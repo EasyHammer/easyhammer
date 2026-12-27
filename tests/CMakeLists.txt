@@ -39,6 +39,7 @@ add_executable(eh_tests
   ../src/Brush.cpp
   ../src/Pointfile.cpp
   ../src/EntityIO.cpp
+  ../src/VPKMount.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/FS.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/String.cpp
   ${kvpp_SOURCE_DIR}/src/sourcepp/parser/Text.cpp

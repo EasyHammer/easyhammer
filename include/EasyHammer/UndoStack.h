@@ -32,6 +32,26 @@ private:
     std::string name_;
 };
 
+class CompositeCommand : public UndoCommand {
+public:
+    CompositeCommand(std::string name, std::vector<std::unique_ptr<UndoCommand>> commands)
+        : name_(std::move(name)), commands_(std::move(commands)) {}
+
+    void Do() override {
+        for (auto& command : commands_) command->Do();
+    }
+
+    void Undo() override {
+        for (auto it = commands_.rbegin(); it != commands_.rend(); ++it) (*it)->Undo();
+    }
+
+    std::string Name() const override { return name_; }
+
+private:
+    std::string name_;
+    std::vector<std::unique_ptr<UndoCommand>> commands_;
+};
+
 // Undo/Redo stack with a fixed capacity.
 class UndoStack {
 public:
@@ -39,10 +59,27 @@ public:
 
     void Push(std::unique_ptr<UndoCommand> cmd) {
         cmd->Do();
-        while (undoStack_.size() >= capacity_) undoStack_.pop();
-        undoStack_.push(std::move(cmd));
-        // New command invalidates redo history
-        while (!redoStack_.empty()) redoStack_.pop();
+        if (grouping_) {
+            groupedCommands_.push_back(std::move(cmd));
+            return;
+        }
+        PushExecuted(std::move(cmd));
+    }
+
+    void BeginGroup(std::string name) {
+        if (grouping_) return;
+        grouping_ = true;
+        groupName_ = std::move(name);
+        groupedCommands_.clear();
+    }
+
+    void EndGroup() {
+        if (!grouping_) return;
+        grouping_ = false;
+        if (groupedCommands_.empty()) return;
+        auto command = std::make_unique<CompositeCommand>(groupName_, std::move(groupedCommands_));
+        groupName_.clear();
+        PushExecuted(std::move(command));
     }
 
     bool Undo() {
@@ -71,12 +108,24 @@ public:
     void Clear() {
         while (!undoStack_.empty()) undoStack_.pop();
         while (!redoStack_.empty()) redoStack_.pop();
+        groupedCommands_.clear();
+        grouping_ = false;
+        groupName_.clear();
     }
 
     size_t Size() const { return undoStack_.size(); }
 
 private:
+    void PushExecuted(std::unique_ptr<UndoCommand> cmd) {
+        while (undoStack_.size() >= capacity_) undoStack_.pop();
+        undoStack_.push(std::move(cmd));
+        // New command invalidates redo history
+        while (!redoStack_.empty()) redoStack_.pop();
+    }
     size_t capacity_;
     std::stack<std::unique_ptr<UndoCommand>> undoStack_;
     std::stack<std::unique_ptr<UndoCommand>> redoStack_;
+    bool grouping_ = false;
+    std::string groupName_;
+    std::vector<std::unique_ptr<UndoCommand>> groupedCommands_;
 };

@@ -22,7 +22,27 @@ and the C++ runtime statically, so no extra DLLs are required.
   panel), Cube (64³ block), Button, Faith Plate, Laser, Funnel, Light Bridge
   and Exit Door entities. Click a palette button, then click in any viewport;
   brushes snap to the grid and entities inherit the matching FGD class from
-  `portal2.fgd`. RMB or Esc cancels placement.
+  `portal2.fgd`. Faith Plate creates both the visible animated
+  `models/props/faith_plate.mdl` prop and its `trigger_catapult` volume, with
+  player/physics launch defaults, an `info_target` destination, and an
+  `OnCatapulted` animation connection. The assembly moves, rotates, selects,
+  deletes, and undoes as one object. Set its Launch target offset in Properties
+  to aim the fling and see the trajectory preview update. Opening an older VMF
+  repairs an incomplete Faith Plate by restoring its missing trigger settings,
+  launch target, model, and animation connection; press Ctrl+S to write those
+  repairs back to the VMF.
+  RMB or Esc cancels placement.
+- **Friendly first launch:** an empty map offers a one-click starter chamber
+  with a sealed room, player start, and light. The Help menu lists viewport
+  controls, `F` frames the selected object in the 3D view, and one Undo removes
+  or restores the whole starter chamber as a single action. Opening a VMF or
+  creating the starter chamber frames the 3D camera and all three 2D views on
+  the map automatically.
+- **Real 3D entity previews:** when Portal 2 assets are mounted, entity meshes
+  and their VTF base textures are rendered from the game VPK, including the
+  placement ghost in the 3D view. Portal lasers
+  show a beam, catapults show their launch arc, and funnels and bridges show
+  effect previews. Schematic previews remain available when a model is missing.
 - **Placement info:** status bar shows active tool, placement mode, snap,
   brush/entity counts, selection count and FPS; viewports show live ghost
   previews, selection labels and entity class names.
@@ -37,12 +57,21 @@ and the C++ runtime statically, so no extra DLLs are required.
 - **Geometry tools:** Block tool (drag a rectangle in a 2D view, Enter to
   commit), Clipping tool (drag clip line, Enter to split/keep), Vertex tool
   (Advanced mode), transform gizmo with single-step undo, Delete, Undo/Redo
-  (Ctrl+Z / Ctrl+Y).
+  (Ctrl+Z / Ctrl+Y). Rotation rings have wider, easier-to-hit targets. Scale
+  mode uses visible square axis handles plus a center handle for uniform
+  scaling. Deleting a generated Faith Plate also removes its model and undo
+  restores its properties and connections.
 - **Map I/O:** open/save `.vmf` (Ctrl+O / Ctrl+S) preserving brush planes,
-  per-face materials and entity keyvalues; FGD loading.
+  per-face materials and entity keyvalues. After the first save, Ctrl+S updates
+  that file directly; Ctrl+Shift+S chooses another path. The title bar shows the
+  current map name. New/Open prompts before replacing a non-empty map and offers
+  a direct save action. FGD loading is also supported.
 - **Helpers & compile:** entity I/O link lines, Faith Plate trajectory arcs,
   laser beams, funnel/light bridge previews, `.lin` pointfile leak visualizer,
   cordon bounds and the F9 compile/run dialog, all driven by the loaded FGD.
+  Compile jobs run in the background so the editor stays responsive while the
+  map builds; completion and leak details appear in the compile log. F9 starts
+  with the current VMF's filename as the in-game map name.
 
 ### Keyboard shortcuts
 
@@ -50,8 +79,11 @@ and the C++ runtime statically, so no extra DLLs are required.
 | --- | --- |
 | `1`–`5` | Selection / Block / Clipping / Vertex (Advanced) / Entity tool |
 | `F7` | Toggle Texture Applier / Viewer |
+| `F` | Frame selected object in the 3D view |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
-| `Ctrl+S` / `Ctrl+O` | Save / Open VMF file |
+| `Ctrl+N` | New map |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+O` | Open VMF file |
 | `Delete` | Delete selection |
 | `Esc` | Cancel placement / active drag |
 | `Enter` | Commit Block or Clip drag |
@@ -63,8 +95,9 @@ bars to move or redock them. Select an object and drag a colored arrow to move
 it on the corresponding axis. Switch Transform to Rotate to use the rings.
 Escape cancels an active transform.
 
-Place a Blank entity, then right-click it to open Properties. Choose its class
-and use Connections to select an event, destination, and action. For example,
+Place a Blank entity, then double-click it with the left mouse button to open
+Properties. Choose its class and use Connections to select an event,
+destination, and action. For example,
 place a Button and an Exit Door, then connect the button's OnPressed to the
 door's Open input. Add OnUnPressed to Close if the door should close on release.
 Alt+drag between entities also creates a connection. Save the map as a VMF to

@@ -26,7 +26,7 @@
 //         uint16 preloadBytes
 //         uint16 archiveIndex   (0x7fff = stored in the _dir file)
 //         uint32 entryOffset    (relative to data section for _dir, else archive start)
-//         uint32 entryLength    (total length including preload bytes)
+//         uint32 entryLength    (bytes stored in the archive, excluding preload bytes)
 //         uint16 terminator     (must be 0xffff)
 //         uint8  preloadData[preloadBytes]
 //
@@ -256,16 +256,17 @@ std::optional<std::vector<unsigned char>> VPKMount::ReadEntry(const std::string&
     if (it == entries_.end()) return std::nullopt;
 
     const Entry& entry = it->second;
-    if (entry.length == 0) return std::vector<unsigned char>{};
+    const size_t preloadCount = entry.preload.size();
+    if (entry.length > std::vector<unsigned char>().max_size() - preloadCount) return std::nullopt;
+    const size_t totalLength = preloadCount + entry.length;
+    if (totalLength == 0) return std::vector<unsigned char>{};
 
-    std::vector<unsigned char> out(entry.length, 0);
-    const size_t preloadCount = std::min(entry.preload.size(), out.size());
+    std::vector<unsigned char> out(totalLength, 0);
     if (preloadCount > 0) {
         std::memcpy(out.data(), entry.preload.data(), preloadCount);
     }
 
-    const size_t remaining = out.size() - preloadCount;
-    if (remaining == 0) return out;
+    if (entry.length == 0) return out;
 
     if (entry.archiveIndex == VPK_DIR_INDEX) {
         std::ifstream file(vpkPath_, std::ios::binary);
@@ -273,7 +274,7 @@ std::optional<std::vector<unsigned char>> VPKMount::ReadEntry(const std::string&
         const uint64_t offset = dataOffset_ + static_cast<uint64_t>(entry.offset);
         file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!ReadExact(file, reinterpret_cast<char*>(out.data() + preloadCount),
-                       static_cast<std::streamsize>(remaining))) {
+                       static_cast<std::streamsize>(entry.length))) {
             return std::nullopt;
         }
     } else {
@@ -281,7 +282,7 @@ std::optional<std::vector<unsigned char>> VPKMount::ReadEntry(const std::string&
         if (!archive) return std::nullopt;
         archive.seekg(static_cast<std::streamoff>(entry.offset), std::ios::beg);
         if (!ReadExact(archive, reinterpret_cast<char*>(out.data() + preloadCount),
-                       static_cast<std::streamsize>(remaining))) {
+                       static_cast<std::streamsize>(entry.length))) {
             return std::nullopt;
         }
     }

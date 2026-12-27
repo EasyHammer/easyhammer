@@ -117,7 +117,8 @@ void Viewport::HandleInput() {
             target += fwd * (io.MouseWheel * 64.f);
         }
         if (io.MouseDown[1] && (io.MouseDelta.x != 0.f || io.MouseDelta.y != 0.f)) {
-            yaw += io.MouseDelta.x * 0.15f;
+            // Screen-right should turn the view to the right (toward -Y from +X).
+            yaw -= io.MouseDelta.x * 0.15f;
             pitch = std::clamp(pitch - io.MouseDelta.y * 0.15f, -89.f, 89.f);
         }
         float speed = 512.f * io.DeltaTime * (io.KeyShift ? 2.5f : 1.f);
@@ -129,12 +130,15 @@ void Viewport::HandleInput() {
         glm::vec3 right = glm::cross(forward, glm::vec3(0.f, 0.f, 1.f));
         if (glm::length(right) > 1e-4f) right = glm::normalize(right);
         glm::vec3 move(0.f);
-        if (ImGui::IsKeyDown(ImGuiKey_W)) move += forward;
-        if (ImGui::IsKeyDown(ImGuiKey_S)) move -= forward;
-        if (ImGui::IsKeyDown(ImGuiKey_D)) move += right;
-        if (ImGui::IsKeyDown(ImGuiKey_A)) move -= right;
-        if (ImGui::IsKeyDown(ImGuiKey_E)) move += glm::vec3(0.f, 0.f, 1.f);
-        if (ImGui::IsKeyDown(ImGuiKey_Q)) move -= glm::vec3(0.f, 0.f, 1.f);
+        // Keep keyboard flight deliberate; hovering a viewport must not move the camera.
+        if (io.MouseDown[1]) {
+            if (ImGui::IsKeyDown(ImGuiKey_W)) move += forward;
+            if (ImGui::IsKeyDown(ImGuiKey_S)) move -= forward;
+            if (ImGui::IsKeyDown(ImGuiKey_D)) move += right;
+            if (ImGui::IsKeyDown(ImGuiKey_A)) move -= right;
+            if (ImGui::IsKeyDown(ImGuiKey_E)) move += glm::vec3(0.f, 0.f, 1.f);
+            if (ImGui::IsKeyDown(ImGuiKey_Q)) move -= glm::vec3(0.f, 0.f, 1.f);
+        }
         if (glm::length(move) > 1e-4f) eye += glm::normalize(move) * speed;
         target = eye + forward * 256.f;
     }

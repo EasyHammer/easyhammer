@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(EasyHammer LANGUAGES CXX C VERSION 1.0.0)
+if(WIN32)
+  enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -166,6 +169,14 @@ foreach(src IN LISTS VTFPP_ALL_SRCS)
   endif()
 endforeach()
 
+# Studio-model reader used by the 3D entity preview.
+set(MDLPP_SOURCES
+  ${kvpp_SOURCE_DIR}/src/mdlpp/mdlpp.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/MDL.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VTX.cpp
+  ${kvpp_SOURCE_DIR}/src/mdlpp/structs/VVD.cpp
+)
+
 message(STATUS "kvpp_SOURCE_DIR=${kvpp_SOURCE_DIR}")
 message(STATUS "VTFPP_ALL_SRCS=${VTFPP_ALL_SRCS}")
 message(STATUS "VTFPP_SOURCES=${VTFPP_SOURCES}")
@@ -195,6 +206,10 @@ add_executable(EasyHammer
   ${VPKPP_SOURCES}
   ${MDLPP_SOURCES}
 )
+
+if(WIN32)
+  target_sources(EasyHammer PRIVATE assets/easyhammer.rc)
+endif()
 
 target_include_directories(EasyHammer PRIVATE
   ${CMAKE_SOURCE_DIR}/include
@@ -262,7 +277,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   add_executable(eh_tests
-    tests/test_main.cpp src/Brush.cpp src/VMF.cpp src/Pointfile.cpp src/EntityIO.cpp
+    tests/test_main.cpp src/Brush.cpp src/VMF.cpp src/Pointfile.cpp src/EntityIO.cpp src/VPKMount.cpp
     ${SOURCEPP_CORE_SOURCES}
   )
   get_target_property(EH_INCLUDE_DIRS EasyHammer INCLUDE_DIRECTORIES)

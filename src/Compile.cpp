@@ -46,9 +46,16 @@ CompileResult MapCompiler::RunTool(
     const std::filesystem::path& workingDir) {
 
     CompileResult result;
+    std::error_code pathError;
+    if (!std::filesystem::exists(toolPath, pathError) || pathError) {
+        result.exitCode = -1;
+        result.stderrLog = "Compile tool not found: " + toolPath.string();
+        return result;
+    }
 
 #ifdef _WIN32
-    // Windows: CreateProcess with redirected stdout/stderr
+    // Merge stdout and stderr into one pipe. Reading two pipes serially can
+    // deadlock if the child fills the pipe that the parent is not reading.
     std::string cmdLine = "\"" + toolPath.string() + "\" " + args;
 
     SECURITY_ATTRIBUTES sa = {};
@@ -56,19 +63,19 @@ CompileResult MapCompiler::RunTool(
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = nullptr;
 
-    HANDLE hStdOutRead, hStdOutWrite;
-    HANDLE hStdErrRead, hStdErrWrite;
-    CreatePipe(&hStdOutRead, &hStdOutWrite, &sa, 0);
-    CreatePipe(&hStdErrRead, &hStdErrWrite, &sa, 0);
-
-    SetHandleInformation(hStdOutRead, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(hStdErrRead, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hOutputRead = nullptr, hOutputWrite = nullptr;
+    if (!CreatePipe(&hOutputRead, &hOutputWrite, &sa, 0)) {
+        result.exitCode = -1;
+        result.stderrLog = "Could not create compile output pipe: " + std::to_string(GetLastError());
+        return result;
+    }
+    SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOA si = {};
     si.cb = sizeof(STARTUPINFOA);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hStdOutWrite;
-    si.hStdError = hStdErrWrite;
+    si.hStdOutput = hOutputWrite;
+    si.hStdError = hOutputWrite;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
     PROCESS_INFORMATION pi = {};
@@ -76,29 +83,23 @@ CompileResult MapCompiler::RunTool(
         nullptr, &cmdLine[0], nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, workingDir.string().c_str(), &si, &pi);
 
-    CloseHandle(hStdOutWrite);
-    CloseHandle(hStdErrWrite);
+    CloseHandle(hOutputWrite);
 
     if (!ok) {
         result.exitCode = -1;
         result.stderrLog = "CreateProcess failed: " + std::to_string(GetLastError());
+        CloseHandle(hOutputRead);
         return result;
     }
 
-    // Read output
+    // Read the merged output until the compiler closes its pipe.
     char buf[4096];
-    DWORD bytes;
-    while (ReadFile(hStdOutRead, buf, sizeof(buf) - 1, &bytes, nullptr) && bytes > 0) {
+    DWORD bytes = 0;
+    while (ReadFile(hOutputRead, buf, sizeof(buf) - 1, &bytes, nullptr) && bytes > 0) {
         buf[bytes] = '\0';
         result.stdoutLog += buf;
     }
-    while (ReadFile(hStdErrRead, buf, sizeof(buf) - 1, &bytes, nullptr) && bytes > 0) {
-        buf[bytes] = '\0';
-        result.stderrLog += buf;
-    }
-
-    CloseHandle(hStdOutRead);
-    CloseHandle(hStdErrRead);
+    CloseHandle(hOutputRead);
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD dwExit = 0;
