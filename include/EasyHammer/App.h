@@ -12,6 +12,7 @@
 #include "EasyHammer/EntityIO.h"
 #include "EasyHammer/Compile.h"
 #include "EasyHammer/Pointfile.h"
+#include "EasyHammer/MCPServer.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -38,6 +39,7 @@ struct PlacementState {
     PlacementKind kind = PlacementKind::None;
     std::string label;         // UI label e.g. "Button"
     std::string entityClass;   // resolved Portal 2 classname
+    int cubeType = 0;          // prop_weighted_cube cube_type keyvalue
 };
 
 
@@ -112,6 +114,7 @@ private:
     void UpdateInteractions();
     void RenderDockLayout();
     void RenderTopBar();
+    void RenderSettingsWindow();
     void RenderToolPalette();
     void RenderRightSidebar();
     void RenderEntityProperties();
@@ -167,6 +170,7 @@ private:
     Viewport* ViewportOfType(Viewport::Type t);
     glm::vec3 MouseToWorldOnPlane(const glm::vec2& local, const Viewport& vp) const;
     glm::vec3 MouseToWorldForPlacement(const glm::vec2& local, const Viewport& vp) const;
+    float HighestBrushSurfaceZ(float x, float y, float fallbackZ) const;
     glm::vec3 SnapToGrid(const glm::vec3& p) const;
     glm::vec3 PlacementPosition() const;
     uint32_t PickEntity(Viewport& vp, const glm::vec2& local, float threshold) const;
@@ -246,6 +250,13 @@ private:
     GizmoMode gizmoMode_ = GizmoMode::Translate;
     bool rotationSnap_ = true;
     bool connectionGraphOpen_ = false;
+    bool settingsWindowOpen_ = false;
+    int settingsCategory_ = 0;
+    char mcpTestStatus_[256] = "Not tested";
+    bool mcpServerEnabled_ = true;
+    int mcpServerPort_ = 8765;
+    char mcpServerStatus_[256] = "Starting";
+    char mcpRegistrationStatus_[384] = "Not registered";
 
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};
@@ -303,6 +314,7 @@ private:
     // --- Portal 2 assets (Milestone 3) ---
     std::filesystem::path portal2Dir_;         // auto-detected or manually set
     VPKMount vpkMount_;                        // mounted pak01_dir.vpk
+    VPKMount dlcVpk_;                          // Portal 2 DLC assets (reflection cube model/materials)
     FGDDocument fgdDoc_;                       // parsed portal2.fgd
     bool fgdLoaded_ = false;
     bool texturesLoaded_ = false;
@@ -331,6 +343,7 @@ private:
     bool hasPlacementPos_ = false;
     int gridSnap_ = 16;
     float blockThickness_ = 128.f;
+    bool snapEntitiesToTopSurface_ = true;
     bool prevLeftDown_ = false;
     bool prevRightDown_ = false;
 
@@ -339,7 +352,8 @@ private:
 
     struct CachedStudioModel {
         bool attempted = false;
-        struct Mesh { std::vector<uint32_t> indices; std::string textureName; };
+        AABB hitboxBounds;
+        struct Mesh { std::vector<uint32_t> indices; std::string textureName; std::vector<std::string> skinTextureNames; };
         struct Pose { std::vector<glm::vec3> positions; std::vector<glm::vec4> rotations; };
         std::vector<glm::vec3> positions;
         std::vector<glm::vec3> normals;
@@ -352,6 +366,7 @@ private:
         std::vector<Mesh> meshes;
     };
     std::unordered_map<std::string, CachedStudioModel> studioModelCache_;
+    AABB EntityLocalBounds(const PlacedEntity& ent) const;
 
     // --- Placed entities (Milestone 4) ---
     std::vector<PlacedEntity> entities_;
