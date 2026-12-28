@@ -238,15 +238,9 @@ bool App::Init() {
         LoadTextures();
     }
 
-    // First-launch detection: if no settings file exists yet, this is the
-    // first time the user has opened EasyHammer. Load the default base map.
+    // Always start with a blank map. The default base map is only opened when
+    // the user explicitly clicks Help > Open Base Map - never on start.
     LoadSettings();
-    if (firstLaunch_) {
-        LoadBaseMap();
-        SaveSettings();
-    }
-    // On subsequent launches start with an empty map: the default map appears
-    // only the first time. It can be reopened anytime via Help > Open Base Map.
 
     return true;
 }
