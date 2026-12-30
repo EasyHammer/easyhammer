@@ -4,13 +4,13 @@ EasyHammer — a unified, easy-to-learn map editor merging BEE2.4, TrenchBroom
 and rathammer into one program for making maps (with a focus on Portal 2 /
 Source engine testing chambers).
 
-## MCP server
-
-The native editor hosts a localhost Streamable HTTP MCP server. Open **File →
-Settings → MCP Server**, enable the server, then use **Add to Codex** or **Add
-to Claude Code** to register the local endpoint. Restart the coding agent after
-registration. Available tools: `inspect_map` and `set_entity_property`; edits
-are saved directly to the supplied VMF file.
+>## MCP server (WIP)
+>
+>The native editor hosts a localhost Streamable HTTP MCP server. Open **File →
+>Settings → MCP Server**, enable the server, then use **Add to Codex** or **Add
+>to Claude Code** to register the local endpoint. Restart the coding agent after
+>registration. Available tools: `inspect_map` and `set_entity_property`; edits
+>are saved directly to the supplied VMF file.
 
 ## EasyHammer Editor (`EasyHammer.exe`)
 
