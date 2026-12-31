@@ -4,6 +4,7 @@
 #include "test_pointfile.cpp"
 #include "test_studio_skinning.cpp"
 #include "test_vpk.cpp"
+#include "test_transforms.cpp"
 
 int main() {
     int failed = 0;
@@ -38,6 +39,12 @@ int main() {
 
     printf("\n=== VPK Tests ===\n");
     if (!test_vpk_preload_entries()) failed++;
+
+    printf("\n=== Source Transform Tests ===\n");
+    if (!test_vmf_angle_parse()) failed++;
+    if (!test_source_euler_order()) failed++;
+    if (!test_basis_similarity()) failed++;
+    if (!test_model_forward_axis()) failed++;
 
     printf("\n=== Results: %d failed ===\n", failed);
     return failed ? 1 : 0;

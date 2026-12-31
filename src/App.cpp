@@ -8,6 +8,7 @@
 
 #include "EasyHammer/GLLoader.h"
 #include "EasyHammer/StudioSkinning.h"
+#include "EasyHammer/SourceTransform.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -786,33 +787,30 @@ static glm::vec3 EntityPreviewExtent(const App::PlacedEntity& ent) {
 
 static glm::vec3 EntityAngles(const App::PlacedEntity& ent,
                               const std::map<uint32_t, std::vector<std::pair<std::string, std::string>>>& keyValues) {
-    glm::vec3 angles(0.f);
     if (auto it = keyValues.find(ent.id); it != keyValues.end())
         for (const auto& kv : it->second) if (kv.first == "angles") {
-            std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
-            break;
+            // VMF angles are Pitch Yaw Roll; SourceTransform owns the
+            // Source coordinate/order conventions so every renderer path agrees.
+            const SourceTransform::Angles parsed = SourceTransform::ParseAngles(kv.second);
+            return glm::vec3(parsed.pitch, parsed.yaw, parsed.roll);
         }
-    return angles;
+    return glm::vec3(0.f);
 }
 
 static glm::mat4 EntityTransform(const glm::vec3& origin, const glm::vec3& angles) {
-    return glm::translate(glm::mat4(1.f), origin) *
-        glm::rotate(glm::mat4(1.f), glm::radians(angles.y), glm::vec3(0, 0, 1)) *
-        glm::rotate(glm::mat4(1.f), glm::radians(angles.x), glm::vec3(0, 1, 0)) *
-        glm::rotate(glm::mat4(1.f), glm::radians(angles.z), glm::vec3(1, 0, 0));
+    // Z-up right-handed Source orientation: Rz(yaw) * Ry(pitch) * Rx(roll).
+    // The editor renders in Source's own basis, so the basis similarity is
+    // identity; it remains explicit for any future coordinate conversion.
+    return SourceTransform::EntityWorldTransform(origin, angles);
 }
 
 static glm::mat4 EntityModelTransform(const App::PlacedEntity& ent, const glm::vec3& angles,
                                       const std::string& modelPath = {}) {
-    glm::mat4 transform = EntityTransform(ent.origin, angles);
-    const bool faithPlateModel = modelPath.find("faith_plate.mdl") != std::string::npos ||
-        (ent.className == "prop_dynamic" && ent.targetname.rfind("faithplate_", 0) == 0);
-    if (faithPlateModel) {
-        // faith_plate.mdl is authored upright, while trigger_catapult's volume
-        // and the Portal 2 placement use its face horizontal on the floor.
-        transform *= glm::rotate(glm::mat4(1.f), glm::radians(90.f), glm::vec3(1, 0, 0));
-    }
-    return transform;
+    // Portal 2 .mdl meshes and VMF entity angles both use +X as forward in
+    // Source's Z-up space. Apply no ad-hoc model roll; any model authored on
+    // another axis is handled by SourceTransform::ModelAxisCorrection.
+    (void)modelPath;
+    return SourceTransform::EntityWorldTransform(ent.origin, angles);
 }
 
 static std::vector<glm::vec3> EntityPreviewCorners(const App::PlacedEntity& ent,
@@ -2373,8 +2371,8 @@ void App::RenderLaserBeams(Viewport& vp) {
         if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end())
             for (const auto& kv : it->second) if (kv.first == "angles")
                 std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
-        float pitch = glm::radians(angles.x), yaw = glm::radians(angles.y);
-        glm::vec3 direction(cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), -sinf(pitch));
+        glm::vec3 direction = SourceTransform::ForwardDirection(
+            SourceTransform::Angles{ angles.x, angles.y, angles.z });
         if (glm::length(direction) < 0.001f) direction = glm::vec3(1.f, 0.f, 0.f);
         direction = glm::normalize(direction);
         const glm::vec3 start = ent.origin + direction * 16.f;
@@ -2419,10 +2417,7 @@ void App::RenderFunnelBridgePreviews(Viewport& vp) {
         if (auto it = entityKeyValues_.find(ent.id); it != entityKeyValues_.end())
             for (const auto& kv : it->second) if (kv.first == "angles")
                 std::sscanf(kv.second.c_str(), "%f %f %f", &angles.x, &angles.y, &angles.z);
-        const glm::mat4 transform = glm::translate(glm::mat4(1.f), ent.origin) *
-            glm::rotate(glm::mat4(1.f), glm::radians(angles.y), glm::vec3(0, 0, 1)) *
-            glm::rotate(glm::mat4(1.f), glm::radians(angles.x), glm::vec3(0, 1, 0)) *
-            glm::rotate(glm::mat4(1.f), glm::radians(angles.z), glm::vec3(1, 0, 0));
+        const glm::mat4 transform = EntityTransform(ent.origin, angles);
         const auto point = [&transform](const glm::vec3& local) {
             return glm::vec3(transform * glm::vec4(local, 1.f));
         };
@@ -2799,22 +2794,13 @@ void App::RotateEntity(uint32_t id, GizmoAxis axis, float angleDeg) {
                 break;
             }
         }
-        const glm::mat4 current =
-            glm::rotate(glm::mat4(1.f), glm::radians(cur[1]), glm::vec3(0, 0, 1)) *
-            glm::rotate(glm::mat4(1.f), glm::radians(cur[0]), glm::vec3(0, 1, 0)) *
-            glm::rotate(glm::mat4(1.f), glm::radians(cur[2]), glm::vec3(1, 0, 0));
+        const glm::mat4 current = SourceTransform::AnglesToMatrix(
+            SourceTransform::Angles{ cur[0], cur[1], cur[2] });
         const glm::mat4 rotated = glm::rotate(glm::mat4(1.f), glm::radians(angleDeg), rotateAxis) * current;
-        const glm::mat3 m(rotated);
-        const float pitch = std::asin(std::clamp(-m[0][2], -1.f, 1.f));
-        const float cp = std::cos(pitch);
-        cur[0] = glm::degrees(pitch);
-        if (std::abs(cp) > 1e-5f) {
-            cur[1] = glm::degrees(std::atan2(m[0][1], m[0][0]));
-            cur[2] = glm::degrees(std::atan2(m[1][2], m[2][2]));
-        } else {
-            cur[1] = glm::degrees(std::atan2(-m[1][0], m[1][1]));
-            cur[2] = 0.f;
-        }
+        const glm::vec3 decomposed = SourceTransform::MatrixToAngles(rotated);
+        cur[0] = decomposed.x;
+        cur[1] = decomposed.y;
+        cur[2] = decomposed.z;
         for (float& value : cur) {
             value = std::remainder(value, 360.f);
             if (value <= -180.f) value += 360.f;
