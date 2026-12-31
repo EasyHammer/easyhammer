@@ -38,6 +38,13 @@ public:
     void RenderUI(const std::function<void(Viewport&)>& sceneDraw = {},
                   const std::function<void(Viewport&)>& overlayDraw = {});
 
+    // Render this viewport offscreen at an arbitrary size and read back
+    // top-down RGBA8 pixels. Used by the MCP screenshot tool for AI visual
+    // inspection without disturbing the interactive UI layout.
+    bool RenderToPixels(int width, int height,
+                        const std::function<void(Viewport&)>& sceneDraw,
+                        std::vector<unsigned char>& rgba);
+
     Type type() const { return type_; }
     DrawMode drawMode() const { return drawMode_; }
     void setDrawMode(DrawMode m) { drawMode_ = m; }

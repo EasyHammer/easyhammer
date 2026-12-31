@@ -39,6 +39,9 @@ extern "C" {
 #define GL_DEPTH24_STENCIL8       0x88F0
 #define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
 #define GL_FRAMEBUFFER_COMPLETE   0x8CD5
+#define GL_SCISSOR_TEST           0x0C11
+#define GL_PACK_ALIGNMENT         0x0D05
+#define GL_NO_ERROR               0
 #define GL_VERSION                0x1F02
 #define GL_ARRAY_BUFFER           0x8892
 #define GL_ELEMENT_ARRAY_BUFFER   0x8893
@@ -97,6 +100,10 @@ extern void (*glBindFramebuffer)(unsigned int, unsigned int);
 extern void (*glFramebufferTexture2D)(unsigned int, unsigned int, unsigned int, unsigned int, int);
 extern void (*glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int);
 extern unsigned int (*glCheckFramebufferStatus)(unsigned int);
+extern void (*glPixelStorei)(unsigned int, int);
+extern void (*glReadBuffer)(unsigned int);
+extern void (*glReadPixels)(int, int, int, int, unsigned int, unsigned int, void*);
+extern void (*glFinish)(void);
 
 extern void (*glGenTextures)(int, unsigned int*);
 extern void (*glDeleteTextures)(int, const unsigned int*);

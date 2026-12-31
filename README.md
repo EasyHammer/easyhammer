@@ -4,13 +4,32 @@ EasyHammer — a unified, easy-to-learn map editor merging BEE2.4, TrenchBroom
 and rathammer into one program for making maps (with a focus on Portal 2 /
 Source engine testing chambers).
 
->## MCP server (WIP)
+>## MCP server
 >
->The native editor hosts a localhost Streamable HTTP MCP server. Open **File →
->Settings → MCP Server**, enable the server, then use **Add to Codex** or **Add
->to Claude Code** to register the local endpoint. Restart the coding agent after
->registration. Available tools: `inspect_map` and `set_entity_property`; edits
->are saved directly to the supplied VMF file.
+>The native editor hosts a localhost Streamable HTTP MCP server (default
+>`http://127.0.0.1:8765/mcp`). Open **File → Settings → MCP Server**, enable the
+>server, then use **Add to Codex** or **Add to Claude Code** to register the
+>local endpoint. Restart the coding agent after registration. A headless stdio
+>server is also available with `EasyHammer --mcp`.
+>
+>When the editor is running, MCP tool calls edit the live open map and render
+>the actual viewports: inspect with `get_map_info`, `list_entities`,
+>`get_entity`, `get_selection`, `list_brushes`, `get_brush`, `list_connections`,
+>`list_entity_classes` and `get_entity_class`; edit entities with
+>`set_entity_property`, `set_entity_properties`, `delete_entity_property`,
+>`add_entity`, `delete_entity`, `set_entity_class`, `move_entity`,
+>`set_entity_angles`, `rotate_entity`; edit geometry with `create_brush`,
+>`delete_brush`, `set_brush_material`, `move_brush`, `rotate_brush`; edit wiring
+>with `add_connection` and `remove_connection`; control selection and camera
+>with `select_entities`, `clear_selection`, `set_camera`, `focus_entity`,
+>`frame_map`; capture PNG views with `screenshot` (`view`: `3d`, `top`,
+>`front`, `side` or `all`); and persist or replace maps with `save_map`,
+>`open_map`, `new_map`, `undo`, `redo`.
+>
+>All entity transforms use Source conventions: Z-up world, +X forward, and VMF
+>Pitch/Yaw/Roll degrees. In headless `--mcp` mode (or when no editor is
+>attached) entity tools take a `path` argument and edit/save that VMF file
+>directly; live-only tools such as screenshots return a clear error.
 
 ## EasyHammer Editor (`EasyHammer.exe`)
 

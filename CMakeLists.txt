@@ -277,7 +277,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   add_executable(eh_tests
-    tests/test_main.cpp src/Brush.cpp src/VMF.cpp src/Pointfile.cpp src/EntityIO.cpp src/VPKMount.cpp
+    tests/test_main.cpp src/Brush.cpp src/VMF.cpp src/Pointfile.cpp src/EntityIO.cpp src/VPKMount.cpp src/MCPServer.cpp
     ${SOURCEPP_CORE_SOURCES}
   )
   get_target_property(EH_INCLUDE_DIRS EasyHammer INCLUDE_DIRECTORIES)

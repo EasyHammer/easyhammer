@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 // Hammer dark charcoal #1E1E1E
 static const ImVec4 kBgColor{0.118f, 0.118f, 0.118f, 1.0f};
@@ -95,6 +96,59 @@ void Viewport::ZoomAt(const glm::vec2& localMouse, float wheel) {
     orthoSize = newSize;
     pan.x = wx - dx * newWpp;
     pan.y = wy - dy * newWpp;
+}
+
+bool Viewport::RenderToPixels(int width, int height,
+                              const std::function<void(Viewport&)>& sceneDraw,
+                              std::vector<unsigned char>& rgba) {
+    width = std::max(1, std::min(width, 4096));
+    height = std::max(1, std::min(height, 4096));
+    const ImVec2 savedContent = contentSize_;
+    contentSize_ = ImVec2((float)width, (float)height);
+    RebuildFBO(width, height);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+    glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
+    if (type_ == Type::Perspective3D) {
+        glDisable(GL_BLEND);
+        glClearColor(kBgColor.x, kBgColor.y, kBgColor.z, kBgColor.w);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_CULL_FACE);
+        Setup3DMatrices();
+        DrawGrid3D();
+        DrawAxes();
+    } else {
+        glDisable(GL_BLEND);
+        glClearColor(kBgColor.x, kBgColor.y, kBgColor.z, kBgColor.w);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDisable(GL_DEPTH_TEST);
+        Setup2DMatrices();
+        DrawGrid2D();
+        DrawAxes();
+    }
+    if (sceneDraw) sceneDraw(*this);
+    glFinish();
+
+    std::vector<unsigned char> raw((size_t)width * (size_t)height * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+    rgba.resize(raw.size());
+    const size_t rowBytes = (size_t)width * 4;
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(rgba.data() + (size_t)y * rowBytes,
+                    raw.data() + (size_t)(height - 1 - y) * rowBytes,
+                    rowBytes);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    contentSize_ = savedContent;
+    const ImGuiIO& io = ImGui::GetIO();
+    glViewport(0, 0, (int)std::max(1.f, io.DisplaySize.x), (int)std::max(1.f, io.DisplaySize.y));
+    return glGetError() == GL_NO_ERROR;
 }
 
 void Viewport::HandleInput() {

@@ -28,6 +28,10 @@ void (*glBindFramebuffer)(unsigned int, unsigned int) = nullptr;
 void (*glFramebufferTexture2D)(unsigned int, unsigned int, unsigned int, unsigned int, int) = nullptr;
 void (*glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int) = nullptr;
 unsigned int (*glCheckFramebufferStatus)(unsigned int) = nullptr;
+void (*glPixelStorei)(unsigned int, int) = nullptr;
+void (*glReadBuffer)(unsigned int) = nullptr;
+void (*glReadPixels)(int, int, int, int, unsigned int, unsigned int, void*) = nullptr;
+void (*glFinish)(void) = nullptr;
 
 void (*glGenTextures)(int, unsigned int*) = nullptr;
 void (*glDeleteTextures)(int, const unsigned int*) = nullptr;
@@ -425,6 +429,10 @@ bool InitGL() {
     LOAD(glFramebufferTexture2D);
     LOAD(glFramebufferRenderbuffer);
     LOAD(glCheckFramebufferStatus);
+    LOAD(glPixelStorei);
+    LOAD(glReadBuffer);
+    LOAD(glReadPixels);
+    LOAD(glFinish);
 
     LOAD(glGenTextures);
     LOAD(glDeleteTextures);

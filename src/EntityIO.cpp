@@ -8,6 +8,13 @@ void EntityIO::RemoveLink(size_t index) {
     if (index < links_.size()) links_.erase(links_.begin() + index);
 }
 
+void EntityIO::RemapEntityId(uint32_t from, uint32_t to) {
+    for (auto& link : links_) {
+        if (link.srcEntityId == from) link.srcEntityId = to;
+        if (link.dstEntityId == from) link.dstEntityId = to;
+    }
+}
+
 std::vector<size_t> EntityIO::FindLinksFrom(uint32_t entityId) const {
     std::vector<size_t> result;
     for (size_t i = 0; i < links_.size(); ++i) {

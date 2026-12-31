@@ -49,6 +49,9 @@ public:
     // Get all links
     const std::vector<IOLink>& links() const { return links_; }
 
+    // Replace references to an entity id after an id remap.
+    void RemapEntityId(uint32_t from, uint32_t to);
+
     // Find links from a source entity
     std::vector<size_t> FindLinksFrom(uint32_t entityId) const;
 

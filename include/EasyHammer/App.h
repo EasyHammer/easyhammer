@@ -26,6 +26,9 @@
 #include <string>
 #include <filesystem>
 #include <future>
+#include <mutex>
+#include <deque>
+#include <atomic>
 #include <glm/glm.hpp>
 
 // Active editing tool
@@ -389,6 +392,18 @@ private:
     Viewport::Type linkView_ = Viewport::Type::Perspective3D;
 
     uint32_t nextBrushId_ = 1;
+
+    // --- MCP live editor bridge ---
+    void ProcessMCPRequests();
+    std::string HandleMCPTool(const std::string& tool, const std::string& argsJson);
+    struct MCPPendingRequest {
+        std::string tool;
+        std::string argsJson;
+        std::promise<std::string> promise;
+    };
+    std::mutex mcpQueueMutex_;
+    std::deque<std::shared_ptr<MCPPendingRequest>> mcpQueue_;
+    std::atomic<bool> mcpShuttingDown_{false};
 
     // --- Compile / Run Map (Milestone 4) ---
     MapCompiler mapCompiler_;

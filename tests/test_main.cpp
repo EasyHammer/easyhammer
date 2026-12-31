@@ -5,6 +5,7 @@
 #include "test_studio_skinning.cpp"
 #include "test_vpk.cpp"
 #include "test_transforms.cpp"
+#include "test_mcp.cpp"
 
 int main() {
     int failed = 0;
@@ -45,6 +46,11 @@ int main() {
     if (!test_source_euler_order()) failed++;
     if (!test_basis_similarity()) failed++;
     if (!test_model_forward_axis()) failed++;
+
+    printf("\n=== MCP Tests ===\n");
+    if (!test_json_roundtrip()) failed++;
+    if (!test_mcp_tool_catalog()) failed++;
+    if (!test_mcp_file_tools()) failed++;
 
     printf("\n=== Results: %d failed ===\n", failed);
     return failed ? 1 : 0;

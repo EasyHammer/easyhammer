@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <algorithm>
 #include <fstream>
 #include <cmath>
@@ -102,7 +103,20 @@ App::App() {
     }
 }
 
-App::~App() { StopMCPHttpServer(); Shutdown(); }
+App::~App() {
+    // Stop accepting requests and release any MCP thread waiting for the UI
+    // before GL/SDL resources are torn down.
+    mcpShuttingDown_ = true;
+    ClearMCPToolHandler();
+    StopMCPHttpServer();
+    {
+        std::lock_guard<std::mutex> lock(mcpQueueMutex_);
+        for (auto& req : mcpQueue_)
+            req->promise.set_value("{\"content\":[{\"type\":\"text\",\"text\":\"Error: EasyHammer is shutting down\"}],\"isError\":true}");
+        mcpQueue_.clear();
+    }
+    Shutdown();
+}
 
 bool App::Init() {
     SDL_SetMainReady();
@@ -242,6 +256,28 @@ bool App::Init() {
     // Always start with a blank map. The default base map is only opened when
     // the user explicitly clicks Help > Open Base Map - never on start.
     LoadSettings();
+
+    // Attach the live editor to the native MCP server. The MCP transport runs
+    // on its own thread; every tool call is marshaled onto the main thread so
+    // map edits, undo state and OpenGL screenshots stay single-threaded.
+    SetMCPToolHandler([this](const std::string& tool, const std::string& argsJson) -> std::string {
+        if (mcpShuttingDown_.load()) return "{\"content\":[{\"type\":\"text\",\"text\":\"Error: EasyHammer is shutting down\"}],\"isError\":true}";
+        auto request = std::make_shared<MCPPendingRequest>();
+        request->tool = tool;
+        request->argsJson = argsJson;
+        std::future<std::string> future = request->promise.get_future();
+        {
+            std::lock_guard<std::mutex> lock(mcpQueueMutex_);
+            mcpQueue_.push_back(request);
+        }
+        // Wait in short slices so shutdown cannot deadlock while the HTTP
+        // thread is blocked waiting for a frame that will never run.
+        while (future.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+            if (mcpShuttingDown_.load())
+                return "{\"content\":[{\"type\":\"text\",\"text\":\"Error: EasyHammer is shutting down\"}],\"isError\":true}";
+        }
+        return future.get();
+    });
 
     return true;
 }
@@ -1489,8 +1525,8 @@ void App::RenderSettingsWindow() {
         }
         ImGui::TextWrapped("%s",mcpRegistrationStatus_);
         ImGui::Separator();
-        ImGui::TextUnformatted("Tools: inspect_map, set_entity_property");
-        ImGui::TextWrapped("Use the absolute path to the VMF file. Changes are saved to disk immediately.");
+        ImGui::TextUnformatted("Tools: get_map_info, list_entities, get_entity, set_entity_property, add_entity, move_entity, rotate_entity, screenshot, ...");
+        ImGui::TextWrapped("AI clients can inspect and edit the live open map, capture viewport screenshots, and save with save_map. Headless --mcp mode edits the VMF path supplied to each tool.");
         if (ImGui::Button("Test VMF edit and read")) {
             try {
                 if (mcpServerEnabled_) {
@@ -5906,6 +5942,7 @@ bool App::SaveVMF(const std::filesystem::path& path) {
 void App::Run() {
     while (running_) {
         ProcessInput();
+        ProcessMCPRequests();
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
