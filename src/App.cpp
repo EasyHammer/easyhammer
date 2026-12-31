@@ -22,61 +22,8 @@
 #include <limits>
 #include <set>
 #include <mdlpp/mdlpp.h>
-#include <regex>
 
 static glm::vec3 EntityPreviewExtent(const App::PlacedEntity& ent);
-
-static std::filesystem::path UserConfigRoot() {
-    const char* appdata = std::getenv("APPDATA");
-    return appdata ? std::filesystem::path(appdata) : std::filesystem::path{};
-}
-static std::filesystem::path UserHome() {
-    const char* home = std::getenv("USERPROFILE");
-    return home ? std::filesystem::path(home) : std::filesystem::path{};
-}
-static bool WriteConfig(const std::filesystem::path& path, const std::string& value, std::string& error) {
-    std::error_code ec; std::filesystem::create_directories(path.parent_path(), ec);
-    std::string old;
-    if (std::filesystem::exists(path)) { std::ifstream in(path, std::ios::binary); old.assign(std::istreambuf_iterator<char>(in), {}); }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) { error = "Could not open " + path.string(); return false; }
-    out << value; out.close();
-    if (!out) { error = "Could not save " + path.string(); return false; }
-    return true;
-}
-static bool RegisterClaudeMCP(const std::string& url, std::string& error) {
-    auto path = UserHome() / ".claude.json";
-    std::string text = "{}";
-    if (std::filesystem::exists(path)) { std::ifstream in(path, std::ios::binary); text.assign(std::istreambuf_iterator<char>(in), {}); }
-    const std::string entry = "\"easyhammer\": {\"type\": \"http\", \"url\": \"" + url + "\"}";
-    auto pos = text.find("\"mcpServers\"");
-    if (pos == std::string::npos) { auto end = text.find_last_of('}'); if (end == std::string::npos) { error = "Claude config is not valid JSON"; return false; } text.insert(end, (text.find_first_not_of(" \t\r\n{") == std::string::npos ? "" : ",") + std::string("\"mcpServers\": {") + entry + "}"); }
-    else { auto open = text.find('{', pos); auto close = text.find('}', open); if (open == std::string::npos || close == std::string::npos) { error = "Claude MCP settings could not be updated safely"; return false; } auto old = text.find("\"easyhammer\""); if (old != std::string::npos && old < close) { auto e = text.find('}', old); if (e != std::string::npos) text.erase(old, e-old+1); close = text.find('}', open); } text.insert(open+1, entry + (open+1 < close && text[open+1] != '}' ? "," : "")); }
-    return WriteConfig(path, text, error);
-}
-static bool RegisterCodexMCP(const std::string& url, std::string& error) {
-    auto path = UserHome() / ".codex" / "config.toml";
-    std::string text; if (std::filesystem::exists(path)) { std::ifstream in(path, std::ios::binary); text.assign(std::istreambuf_iterator<char>(in), {}); }
-    std::istringstream input(text); std::string line, kept; bool skipping = false;
-    while (std::getline(input, line)) {
-        if (!line.empty() && line.front() == '[') {
-            skipping = line == "[mcp_servers.easyhammer]";
-        }
-        if (!skipping) kept += line + "\n";
-    }
-    text = std::move(kept);
-    text += (text.empty() || text.back() == '\n' ? "" : "\n") + std::string("\n[mcp_servers.easyhammer]\nurl = \"") + url + "\"\nenabled = true\n";
-    return WriteConfig(path, text, error);
-}
-static bool ConfigHas(const std::filesystem::path& path, const std::string& needle) {
-    std::ifstream in(path, std::ios::binary); if (!in) return false;
-    std::string text((std::istreambuf_iterator<char>(in)), {}); return text.find(needle) != std::string::npos;
-}
-static void RefreshMCPRegistrationStatus(char* out, size_t size) {
-    const bool codex = ConfigHas(UserHome()/".codex"/"config.toml", "[mcp_servers.easyhammer]");
-    const bool claude = ConfigHas(UserHome()/".claude.json", "\"easyhammer\"");
-    snprintf(out, size, "Codex: %s | Claude Code: %s", codex ? "registered" : "not registered", claude ? "registered" : "not registered");
-}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -90,18 +37,9 @@ static HWND EditorDialogOwner(SDL_Window* window) {
 }
 #endif
 
-App::App() {
-    RefreshMCPRegistrationStatus(mcpRegistrationStatus_, sizeof(mcpRegistrationStatus_));
-    std::string error;
-    if (!StartMCPHttpServer(static_cast<unsigned short>(mcpServerPort_), error)) {
-        mcpServerEnabled_ = false;
-        snprintf(mcpServerStatus_, sizeof(mcpServerStatus_), "Could not start: %s", error.c_str());
-    } else {
-        snprintf(mcpServerStatus_, sizeof(mcpServerStatus_), "Running at http://127.0.0.1:%d/mcp", mcpServerPort_);
-    }
-}
+App::App() = default;
 
-App::~App() { StopMCPHttpServer(); Shutdown(); }
+App::~App() { Shutdown(); }
 
 bool App::Init() {
     SDL_SetMainReady();
@@ -1432,7 +1370,7 @@ void App::RenderSettingsWindow() {
     if (!settingsWindowOpen_) return;
     ImGui::SetNextWindowSize(ImVec2(560.f, 360.f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Settings", &settingsWindowOpen_)) { ImGui::End(); return; }
-    const char* categories[] = {"General", "Editing", "Viewports", "Assets", "MCP Server"};
+    const char* categories[] = {"General", "Editing", "Viewports", "Assets"};
     ImGui::BeginChild("SettingsCategories", ImVec2(140.f, 0.f), true);
     for (int i = 0; i < IM_ARRAYSIZE(categories); ++i)
         if (ImGui::Selectable(categories[i], settingsCategory_ == i)) settingsCategory_ = i;
@@ -1455,78 +1393,6 @@ void App::RenderSettingsWindow() {
         ImGui::Checkbox("SmartEdit entity properties", &entitySmartEdit_);
         ImGui::TextWrapped("Portal 2 assets: %s", portal2Dir_.empty() ? "not configured" : portal2Dir_.string().c_str());
         if (ImGui::Button("Reload Portal 2 assets")) { LoadFGD(); LoadTextures(); }
-    } else if (settingsCategory_ == 4) {
-        ImGui::TextWrapped("Run the MCP server inside EasyHammer so connected AI clients can inspect and edit VMF maps.");
-        if (ImGui::Checkbox("MCP server running", &mcpServerEnabled_)) {
-            if (mcpServerEnabled_) {
-                std::string error;
-                if (!StartMCPHttpServer(static_cast<unsigned short>(mcpServerPort_), error)) {
-                    mcpServerEnabled_ = false;
-                    snprintf(mcpServerStatus_, sizeof(mcpServerStatus_), "Could not start: %s", error.c_str());
-                } else snprintf(mcpServerStatus_, sizeof(mcpServerStatus_), "Running at http://127.0.0.1:%d/mcp", mcpServerPort_);
-            } else {
-                StopMCPHttpServer();
-                snprintf(mcpServerStatus_, sizeof(mcpServerStatus_), "Stopped");
-            }
-        }
-        ImGui::BeginDisabled(mcpServerEnabled_);
-        ImGui::InputInt("Local port", &mcpServerPort_);
-        ImGui::EndDisabled();
-        ImGui::TextWrapped("Connection: http://127.0.0.1:%d/mcp", mcpServerPort_);
-        ImGui::TextWrapped("Status: %s", mcpServerStatus_);
-        if (ImGui::Button("Copy connection URL")) {
-            char url[96]; snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", mcpServerPort_);
-            SDL_SetClipboardText(url);
-        }
-        if (ImGui::Button("Add to Codex")) {
-            std::string error; char url[96]; snprintf(url,sizeof(url),"http://127.0.0.1:%d/mcp",mcpServerPort_);
-            if (RegisterCodexMCP(url,error)) snprintf(mcpRegistrationStatus_,sizeof(mcpRegistrationStatus_),"Added to Codex. Fully restart Codex to connect.");
-            else snprintf(mcpRegistrationStatus_,sizeof(mcpRegistrationStatus_),"Codex registration failed: %s",error.c_str());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Add to Claude Code")) {
-            std::string error; char url[96]; snprintf(url,sizeof(url),"http://127.0.0.1:%d/mcp",mcpServerPort_);
-            if (RegisterClaudeMCP(url,error)) snprintf(mcpRegistrationStatus_,sizeof(mcpRegistrationStatus_),"Added to Claude Code. Fully restart Claude Code to connect.");
-            else snprintf(mcpRegistrationStatus_,sizeof(mcpRegistrationStatus_),"Claude Code registration failed: %s",error.c_str());
-        }
-        ImGui::TextWrapped("%s",mcpRegistrationStatus_);
-        ImGui::Separator();
-        ImGui::TextUnformatted("Tools: inspect_map, set_entity_property");
-        ImGui::TextWrapped("Use the absolute path to the VMF file. Changes are saved to disk immediately.");
-        if (ImGui::Button("Test VMF edit and read")) {
-            try {
-                if (mcpServerEnabled_) {
-                    std::string result;
-                    if (!TestMCPHttpServer(static_cast<unsigned short>(mcpServerPort_), result)) throw std::runtime_error(result);
-                    snprintf(mcpTestStatus_, sizeof(mcpTestStatus_), "%s", result.c_str());
-                    ImGui::EndChild(); ImGui::End(); return;
-                }
-                const auto testPath = std::filesystem::temp_directory_path() / "easyhammer_mcp_roundtrip.vmf";
-                KVDocument original;
-                KVElement entity("entity", {});
-                AddChild(entity, "id", "1");
-                AddChild(entity, "classname", "info_player_start");
-                AddChild(entity, "targetname", "mcp_roundtrip");
-                original.root.push_back(std::move(entity));
-                if (!::SaveVMF(testPath, original)) throw std::runtime_error("could not write test VMF");
-                KVDocument edited;
-                if (!::LoadVMF(testPath, edited)) throw std::runtime_error("could not read test VMF");
-                auto it = std::find_if(edited.root.begin(), edited.root.end(), [](const KVElement& e) { return e.key == "entity"; });
-                if (it == edited.root.end()) throw std::runtime_error("test entity missing after read");
-                AddChild(*it, "mcp_test_value", "written by launcher");
-                if (!::SaveVMF(testPath, edited)) throw std::runtime_error("could not save edited test VMF");
-                KVDocument verified;
-                if (!::LoadVMF(testPath, verified)) throw std::runtime_error("could not read edited test VMF");
-                auto check = std::find_if(verified.root.begin(), verified.root.end(), [](const KVElement& e) { return e.key == "entity"; });
-                const auto* value = check == verified.root.end() ? nullptr : FindChild(*check, "mcp_test_value");
-                if (!value || value->value != "written by launcher") throw std::runtime_error("edited property did not round-trip");
-                std::filesystem::remove(testPath);
-                snprintf(mcpTestStatus_, sizeof(mcpTestStatus_), "Passed: edited and read back VMF property.");
-            } catch (const std::exception& e) {
-                snprintf(mcpTestStatus_, sizeof(mcpTestStatus_), "Test failed: %s", e.what());
-            }
-        }
-        ImGui::TextWrapped("%s", mcpTestStatus_);
     } else {
         ImGui::TextDisabled("Editor settings and preferences.");
     }

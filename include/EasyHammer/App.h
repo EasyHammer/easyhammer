@@ -12,7 +12,6 @@
 #include "EasyHammer/EntityIO.h"
 #include "EasyHammer/Compile.h"
 #include "EasyHammer/Pointfile.h"
-#include "EasyHammer/MCPServer.h"
 
 #include <SDL2/SDL.h>
 #include "EasyHammer/GLLoader.h"
@@ -262,11 +261,6 @@ private:
     bool connectionGraphOpen_ = false;
     bool settingsWindowOpen_ = false;
     int settingsCategory_ = 0;
-    char mcpTestStatus_[256] = "Not tested";
-    bool mcpServerEnabled_ = true;
-    int mcpServerPort_ = 8765;
-    char mcpServerStatus_[256] = "Starting";
-    char mcpRegistrationStatus_[384] = "Not registered";
 
     std::vector<Brush> brushes_;
     UndoStack undoStack_{256};
